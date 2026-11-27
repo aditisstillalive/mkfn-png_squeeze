@@ -81,6 +81,9 @@ export function filtered(f: Form, width: number, height: number, choice: number 
     r[0] = t;
     return r;
   });
+  // 'brute70': brute force with the unfiltered row's bytes weighed at 0.7, which keeps rows unfiltered where the
+  // image repeats across rows (a filter row by row breaks those repeats for the rows after it).
+  const zeroWeight = choice === 'brute70' ? 0.7 : 1;
   for (let y = 0; y < height; y++) {
     const cur = f.samples.subarray(y * stride, (y + 1) * stride);
     const prev = y === 0 ? null : f.samples.subarray((y - 1) * stride, y * stride);
@@ -98,7 +101,10 @@ export function filtered(f: Form, width: number, height: number, choice: number 
       filterRow(t, cur, prev, f.bpp, r.subarray(1));
       let cost = 0;
       if (choice === 'minsum') for (let x = 1; x <= stride; x++) cost += r[x] < 128 ? r[x] : 256 - r[x];
-      else cost = deflateRawSync(r, before.length === 0 ? { level: BRUTE_LEVEL, memLevel: 9 } : { level: BRUTE_LEVEL, memLevel: 9, dictionary: before }).length;
+      else {
+        cost = deflateRawSync(r, before.length === 0 ? { level: BRUTE_LEVEL, memLevel: 9 } : { level: BRUTE_LEVEL, memLevel: 9, dictionary: before }).length;
+        if (t === 0) cost *= zeroWeight;
+      }
       if (cost < best) {
         best = cost;
         type = t;
@@ -119,7 +125,7 @@ export function squeeze(rgba: Uint8Array, width: number, height: number, set: Se
   for (const f of formsOf(rgba)) {
     // On these screenshots only two choices ever win (measured over 24 drawn images): every row unfiltered, or
     // brute force; zlib at level 6 ranks them as level 9 does.
-    const choices: (number | string)[] = f.palette ? [0] : [0, 'brute'];
+    const choices: (number | string)[] = f.palette ? [0] : [0, 'brute', 'brute70'];
     for (const c of choices) {
       const raw = filtered(f, width, height, c);
       const bytes = deflateSync(raw, { level: 6, memLevel: 9 }).length + (f.plte ? 12 + f.plte.length : 0) + (f.trns ? 12 + f.trns.length : 0);
