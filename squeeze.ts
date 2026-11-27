@@ -125,9 +125,9 @@ export function filtered(f: Form, width: number, height: number, choice: number 
 export type Effort = { iterations: number; depth: number; choices: (number | string)[] };
 export type Settings = { full: Effort; heavy: Effort; heavyBytes: number; dump?: (raw: Uint8Array, ct: number) => void };
 export const DEFAULTS: Settings = {
-  full: { iterations: 4, depth: 512, choices: [0, 'brute', 'brute70'] },
+  full: { iterations: 3, depth: 512, choices: [0, 'brute', 'brute70'] },
   heavy: { iterations: 2, depth: 128, choices: [0, 'brute'] },
-  heavyBytes: 600_000,
+  heavyBytes: 400_000,
 };
 
 /** The smallest PNG this entry finds for the image. */
