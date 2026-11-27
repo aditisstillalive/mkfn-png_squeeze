@@ -57,7 +57,7 @@ function grow(pool: Uint32Array): Uint32Array {
   return g;
 }
 
-export function findMatches(data: Uint8Array, depth: number, nice: number): Matches {
+export function findMatches(data: Uint8Array, depth: number, nice: number, stride = 0): Matches {
   const n = data.length;
   // w4[i]: the four bytes from i as one word, to compare matches four bytes a step.
   const w4 = new Int32Array(n);
@@ -83,7 +83,7 @@ export function findMatches(data: Uint8Array, depth: number, nice: number): Matc
     // Inside a long match ("interior"): the position still goes into the tree, and what it finds, with the long
     // match's own tail, is recorded flagged TAIL (the parse takes each whole), so the parse there stays cheap.
     const interior = skip > 0;
-    const flag = interior ? TAIL : 0;
+    const flag = interior && (stride === 0 || pos % stride !== 0) ? TAIL : 0;
     if (interior) {
       skip--;
       skipLen--;
@@ -794,11 +794,16 @@ function exactBits(lz: Lz, from: number, to: number): number {
 
 // ---------------------------------------------------------------- the encoder
 
-export type Options = { iterations: number; maxChain: number; nice: number; maxBlocks: number };
+/**
+ * iterations: of the cost model; maxChain: the match tree's search depth; nice: the length that ends a search;
+ * maxBlocks: per split; stride: every stride-th position inside a long match keeps all its match lengths (0: none);
+ * polish: rounds of re-parsing each final block on its own costs and splitting again.
+ */
+export type Options = { iterations: number; maxChain: number; nice: number; maxBlocks: number; stride?: number; polish?: number };
 
 /** The raw deflate stream of data. */
 export function deflateRaw(data: Uint8Array, opt: Options, matches?: Matches): Uint8Array {
-  const m = matches ?? findMatches(data, opt.maxChain, opt.nice);
+  const m = matches ?? findMatches(data, opt.maxChain, opt.nice, opt.stride ?? 0);
   const n = data.length;
   // Split on a greedy parse, then optimise each block's parse on its own costs.
   const g = new Lz();
@@ -846,6 +851,23 @@ export function deflateRaw(data: Uint8Array, opt: Options, matches?: Matches): U
     }
     return { best, bits: bestBits };
   };
+  /** One exact-code pass on data[from, to) from parse `best`: the better of the two. */
+  const exactPass = (from: number, to: number, best: Lz, bestBits: number): { best: Lz; bits: number } => {
+    for (let pass = 0; pass < EXACT; pass++) {
+      histogram(best, 0, best.size, ll, d);
+      const code = dynamicCode(ll, d);
+      for (let i = 0; i < 256; i++) litCost[i] = code.ll[i] || 16;
+      for (let L = 3; L <= 258; L++) lenCost[L] = (code.ll[LEN_SYM[L]] || 16) + LEN_EB[L];
+      for (let dd = 1; dd <= 32768; dd++) distCost[dd] = (code.dl[DIST_SYM[dd]] || 16) + DEXT[DIST_SYM[dd]];
+      const cur = new Lz();
+      shortestPath(data, m, from, to, litCost, lenCost, distCost, cur);
+      const bits = exactBits(cur, 0, cur.size);
+      if (bits >= bestBits) break;
+      best = cur;
+      bestBits = bits;
+    }
+    return { best, bits: bestBits };
+  };
   for (let b = 0; b + 1 < bytePos.length; b++) {
     const from = bytePos[b];
     const to = bytePos[b + 1];
@@ -886,9 +908,35 @@ export function deflateRaw(data: Uint8Array, opt: Options, matches?: Matches): U
   for (let i = 0; i + 1 < bounds.length; i++) total2 += exactBits(all, bounds[i], bounds[i + 1]);
   let total1 = 0;
   for (let i = 0; i + 1 < blockItems.length; i++) total1 += exactBits(all, blockItems[i], blockItems[i + 1]);
-  const use = total2 < total1 ? bounds : blockItems;
+  let use = total2 < total1 ? bounds : blockItems;
+  let cur = all;
+  for (let round = 0; round < (opt.polish ?? 0); round++) {
+    // Re-parse each block on its own costs, then split the result again.
+    const next = new Lz();
+    const items: number[] = [0];
+    let p = 0;
+    for (let i = 0; i + 1 < use.length; i++) {
+      const seg = new Lz();
+      seg.append(cur, use[i], use[i + 1]);
+      let len = 0;
+      for (let j = 0; j < seg.size; j++) len += seg.dist[j] === 0 ? 1 : seg.litlen[j];
+      const r1 = refine(p, p + len, seg, 1);
+      const r2 = exactPass(p, p + len, r1.best, r1.bits);
+      next.append(r2.best);
+      items.push(next.size);
+      p += len;
+    }
+    let t1 = 0;
+    for (let i = 0; i + 1 < items.length; i++) t1 += exactBits(next, items[i], items[i + 1]);
+    const f2 = splitPoints(next, opt.maxBlocks);
+    const b2 = [0, ...f2, next.size];
+    let t2 = 0;
+    for (let i = 0; i + 1 < b2.length; i++) t2 += exactBits(next, b2[i], b2[i + 1]);
+    cur = next;
+    use = t2 < t1 ? b2 : items;
+  }
   const w = new Bits(Math.max(1024, n >> 3));
-  for (let i = 0; i + 1 < use.length; i++) writeBlock(w, all, use[i], use[i + 1], i + 2 === use.length);
+  for (let i = 0; i + 1 < use.length; i++) writeBlock(w, cur, use[i], use[i + 1], i + 2 === use.length);
   return w.bytes();
 }
 
@@ -904,4 +952,43 @@ export function zlibOf(raw: Uint8Array, adler: number): Uint8Array {
   out[e + 2] = (adler >>> 8) & 255;
   out[e + 3] = adler & 255;
   return out;
+}
+
+/** A quick estimate of the deflate size of data in bits, to rank candidate filterings: one shortest path from a greedy parse. */
+export function estimateBits(data: Uint8Array, depth: number): number {
+  const m = findMatches(data, depth, 258);
+  const n = data.length;
+  const g = new Lz();
+  greedy(data, m, 0, n, g, 3);
+  const ll = new Float64Array(288);
+  const d = new Float64Array(32);
+  const litCost = new Float64Array(256);
+  const lenCost = new Float64Array(259);
+  const distCost = new Float64Array(32769);
+  const sp = splitPoints(g, 30);
+  const bytePos: number[] = [0];
+  {
+    let p = 0;
+    let k = 0;
+    for (let i = 0; i < g.size; i++) {
+      if (k < sp.length && sp[k] === i) {
+        bytePos.push(p);
+        k++;
+      }
+      p += g.dist[i] === 0 ? 1 : g.litlen[i];
+    }
+    bytePos.push(n);
+  }
+  let bits = 0;
+  let item = 0;
+  const bounds = [...sp, g.size];
+  for (let b = 0; b + 1 < bytePos.length; b++) {
+    histogram(g, item, bounds[b], ll, d);
+    item = bounds[b];
+    costsOf(ll, d, litCost, lenCost, distCost);
+    const cur = new Lz();
+    shortestPath(data, m, bytePos[b], bytePos[b + 1], litCost, lenCost, distCost, cur);
+    bits += exactBits(cur, 0, cur.size);
+  }
+  return bits;
 }

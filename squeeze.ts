@@ -1,7 +1,7 @@
 // The search: the colour forms that hold the image exactly, the row filters, and the deflate stream of the winner.
 import { deflateRawSync, deflateSync, inflateSync } from 'node:zlib';
 import { adler32, filterRow, writePng } from './png.ts';
-import { deflateRaw, zlibOf } from './deflate.ts';
+import { deflateRaw, estimateBits, zlibOf } from './deflate.ts';
 
 export type Form = { ct: number; bpp: number; samples: Uint8Array; plte: Uint8Array | null; trns: Uint8Array | null; palette: boolean };
 
@@ -64,7 +64,8 @@ const BRUTE_CONTEXT = 32768;
 
 /**
  * The filtered data, each row behind its filter byte: a fixed filter (0 to 4) for every row, or per row the one zlib
- * writes in the fewest bytes after the data before it ('brute', or 'brute70' leaning to unfiltered rows).
+ * writes in the fewest bytes after the data before it ('brute', or 'bruteNN' leaning to unfiltered rows, their bytes
+ * weighed at NN%).
  */
 export function filtered(f: Form, width: number, height: number, choice: number | string): Uint8Array {
   const stride = width * f.bpp;
@@ -76,7 +77,7 @@ export function filtered(f: Form, width: number, height: number, choice: number 
   });
   // 'brute70': brute force with the unfiltered row's bytes weighed at 0.7, which keeps rows unfiltered where the
   // image repeats across rows (a filter row by row breaks those repeats for the rows after it).
-  const zeroWeight = choice === 'brute70' ? 0.7 : 1;
+  const zeroWeight = typeof choice === 'string' && choice.length > 5 ? Number(choice.slice(5)) / 100 : 1;
   for (let y = 0; y < height; y++) {
     const cur = f.samples.subarray(y * stride, (y + 1) * stride);
     const prev = y === 0 ? null : f.samples.subarray((y - 1) * stride, y * stride);
@@ -105,44 +106,77 @@ export function filtered(f: Form, width: number, height: number, choice: number 
 }
 
 /**
- * The effort: the filter choices screened and the deflate's iterations and match-tree depth, at full effort and at the
+ * The effort: the filter choices screened and the deflate's options (iterations, match-tree depth, the stride of
+ * positions inside long matches that keep every match length, rounds of re-parsing the final blocks), at full effort and at the
  * light effort a photo-heavy image gets (`heavy`, when zlib writes its unfiltered form in at least `heavyBytes`).
  * Points per byte saved fall as an image's size grows, and such images gain little from effort (measured: under 0.7%
  * of their bytes, about 2 points of 1000 each) while costing the most time, so the light effort keeps the set's wall
  * low wherever the draw lands, by work, not by the clock.
  */
-export type Effort = { iterations: number; depth: number; choices: (number | string)[] };
+export type Effort = { iterations: number; depth: number; stride: number; polish: number; choices: (number | string)[] };
 export type Settings = { full: Effort; heavy: Effort; heavyBytes: number; dump?: (raw: Uint8Array, ct: number) => void };
 export const DEFAULTS: Settings = {
-  full: { iterations: 3, depth: 512, choices: [0, 'brute', 'brute70'] },
-  heavy: { iterations: 2, depth: 128, choices: [0, 'brute'] },
+  full: { iterations: 3, depth: 512, stride: 0, polish: 0, choices: [0, 'brute', 'brute70'] },
+  heavy: { iterations: 2, depth: 128, stride: 0, polish: 0, choices: [0, 'brute'] },
   heavyBytes: 400_000,
 };
 
+/** The rows of the filtered data in every other band of SAMPLE_BAND rows: what the estimate ranks candidates on. */
+const SAMPLE_BAND = 24;
+/** The match-tree depth of the estimate. */
+const ESTIMATE_DEPTH = 16;
+/** Candidates within this share of the best zlib size are ranked by the estimate of this entry's own deflate. */
+const NEAR = 1.03;
+
+function sampled(raw: Uint8Array, rowBytes: number, height: number): Uint8Array {
+  const out = new Uint8Array(raw.length);
+  let o = 0;
+  for (let y = 0; y < height; y += 2 * SAMPLE_BAND) {
+    const part = raw.subarray(y * rowBytes, Math.min(height, y + SAMPLE_BAND) * rowBytes);
+    out.set(part, o);
+    o += part.length;
+  }
+  return out.subarray(0, o);
+}
+
 /** The smallest PNG this entry finds for the image. */
 export function squeeze(rgba: Uint8Array, width: number, height: number, set: Settings = DEFAULTS): Uint8Array {
-  // Screen every form and filter choice by zlib, then write the winner with the optimal-parsing deflate.
-  let best: { f: Form; raw: Uint8Array; bytes: number; effort: Effort } | null = null;
+  // Screen every form and filter choice by zlib; rank those near the best by an estimate of the optimal-parsing
+  // deflate (zlib's ranking and ours disagree by up to 3%); write the winner with the optimal-parsing deflate.
+  type Cand = { f: Form; raw: Uint8Array; bytes: number; effort: Effort };
+  const cands: Cand[] = [];
   for (const f of formsOf(rgba)) {
     // On these screenshots only these choices win (measured over 24 drawn images): every row unfiltered, or brute
-    // force, plain or leaning to unfiltered rows; zlib at level 6 ranks them as level 9 does. Palette indices stay
-    // unfiltered. The unfiltered choice goes first: its bytes say whether the image is heavy.
+    // force, plain or leaning to unfiltered rows. Palette indices stay unfiltered. The unfiltered choice goes first:
+    // its bytes say whether the image is heavy.
     const extra = 12 * ((f.plte ? 1 : 0) + (f.trns ? 1 : 0)) + (f.plte ? f.plte.length : 0) + (f.trns ? f.trns.length : 0);
     const raw0 = filtered(f, width, height, 0);
     const bytes0 = deflateSync(raw0, { level: 6, memLevel: 9 }).length + extra;
     const effort = !f.palette && bytes0 >= set.heavyBytes ? set.heavy : set.full;
-    if (best === null || bytes0 < best.bytes) best = { f, raw: raw0, bytes: bytes0, effort };
+    cands.push({ f, raw: raw0, bytes: bytes0, effort });
     if (f.palette) continue;
     for (const c of effort.choices) {
       if (c === 0) continue;
       const raw = filtered(f, width, height, c);
-      const bytes = deflateSync(raw, { level: 6, memLevel: 9 }).length + extra;
-      if (bytes < best.bytes) best = { f, raw, bytes, effort };
+      cands.push({ f, raw, bytes: deflateSync(raw, { level: 6, memLevel: 9 }).length + extra, effort });
     }
   }
-  const { f, raw, effort } = best!;
+  let best = cands.reduce((a, c) => (c.bytes < a.bytes ? c : a));
+  const near = cands.filter((c) => c.bytes <= best.bytes * NEAR);
+  if (near.length > 1 && best.effort === set.full) {
+    let bestBits = Infinity;
+    for (const c of near) {
+      const extra = 12 * ((c.f.plte ? 1 : 0) + (c.f.trns ? 1 : 0)) + (c.f.plte ? c.f.plte.length : 0) + (c.f.trns ? c.f.trns.length : 0);
+      const bits = estimateBits(sampled(c.raw, width * c.f.bpp + 1, height), ESTIMATE_DEPTH) + 4 * extra; // half the rows: half the palette's share
+      if (bits < bestBits) {
+        bestBits = bits;
+        best = c;
+      }
+    }
+  }
+  const { f, raw, effort } = best;
   set.dump?.(raw, f.ct);
-  let z = zlibOf(deflateRaw(raw, { iterations: effort.iterations, maxChain: effort.depth, nice: 258, maxBlocks: 30 }), adler32(raw));
+  let z = zlibOf(deflateRaw(raw, { iterations: effort.iterations, maxChain: effort.depth, nice: 258, maxBlocks: 30, stride: effort.stride, polish: effort.polish }), adler32(raw));
   // Should the stream not inflate back to exactly the data, zlib's own stream of it.
   let back: Uint8Array | null = null;
   try {

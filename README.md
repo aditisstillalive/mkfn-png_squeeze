@@ -16,7 +16,9 @@ as the smallest PNG it can find and writes it to `/output/<id>/image.png`.
 - **Row filters**: palette indices are written unfiltered. Other forms screen three choices by zlib at level 6:
   every row unfiltered, per-row brute force (each row's five filters compressed by zlib after the 32 KiB before it), and
   the same brute force with the unfiltered row weighed at 0.7 (keeps rows unfiltered where the image repeats across
-  rows). On drawn screenshots no other choice (fixed Sub/Up/Average/Paeth, minimum sum) ever won.
+  rows). On drawn screenshots no other choice (fixed Sub/Up/Average/Paeth, minimum sum) ever won. zlib only screens:
+  every candidate within 3% of zlib's best is ranked by an estimate of this entry's own deflate (one shortest path
+  on every other 24-row band), since zlib and the optimal parser disagree by up to 3% on which filtering is smaller.
 - **Deflate** (`deflate.ts`, written for this entry): an optimal-parsing encoder in the manner of zopfli.
   - A binary-tree match finder (as libdeflate's) caches every position's matches once. Inside a long (258-byte) match
     the positions still enter the tree, and their matches are kept as full-length-only edges, so the parse stays cheap.
