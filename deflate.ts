@@ -29,20 +29,24 @@ const DIST_SYM = new Uint8Array(32769);
 for (let s = 0; s < 30; s++) for (let d = DBASE[s]; d < DBASE[s] + (1 << DEXT[s]) && d <= 32768; d++) DIST_SYM[d] = s;
 
 const WINDOW = 32768;
-/** The shortest match the second start's greedy parse takes, and the iterations tried from each start. */
+const MAX_MATCH = 258;
+/** The shortest match the second start's greedy parse takes. */
 const LONG_START = 12;
+/** The iterations run from each start before the better goes on. */
 const PROBE = 1;
+/** The passes priced by whole code lengths after the iterations. */
+const EXACT = 1;
 /** The flag of a cached match that is the tail of a long match found before: the parse tries only its full length. */
 const TAIL = 1 << 24;
-const INNER_NICE = 258;
-const MAX_MATCH = 258;
 
 // ---------------------------------------------------------------- the match cache
 
 /**
- * Every position's matches, as breakpoints: for a position p, pool[start[p] .. start[p+1]) holds (length << 15 | dist - 1)
- * with lengths increasing and distances increasing, so a length L is best reached by the first breakpoint at or past L.
- * A match of at least `nice` bytes ends the search and the positions it covers are not searched (they keep no matches).
+ * Every position's matches, as breakpoints: for a position p, pool[start[p] .. start[p+1]) holds
+ * (length << 15 | dist - 1) with lengths increasing, so a length L is reached by the first breakpoint at or past L.
+ * The finder is a binary tree over the window (as libdeflate's bt_matchfinder) with a hash table for length 3. A match
+ * of at least `nice` bytes ends a search; the positions it covers ("interior") still go into the tree, and their
+ * matches, the long match's own tail among them, are flagged TAIL: the parse tries each only at its full length.
  */
 export type Matches = { start: Int32Array; pool: Uint32Array };
 
@@ -53,7 +57,7 @@ function grow(pool: Uint32Array): Uint32Array {
   return g;
 }
 
-export function findMatches(data: Uint8Array, depth: number, nice: number, innerDepth = depth): Matches {
+export function findMatches(data: Uint8Array, depth: number, nice: number): Matches {
   const n = data.length;
   // w4[i]: the four bytes from i as one word, to compare matches four bytes a step.
   const w4 = new Int32Array(n);
@@ -107,8 +111,7 @@ export function findMatches(data: Uint8Array, depth: number, nice: number, inner
     head4[h4] = pos;
     let ltSlot = 2 * (pos & MASK);
     let gtSlot = ltSlot + 1;
-    const niceWalk = interior ? INNER_NICE : nice;
-    const niceHere = niceWalk < maxLen ? niceWalk : maxLen;
+    const niceHere = nice < maxLen ? nice : maxLen;
     if (cur <= cutoff) {
       child[ltSlot] = -WINDOW - 1;
       child[gtSlot] = -WINDOW - 1;
@@ -118,7 +121,7 @@ export function findMatches(data: Uint8Array, depth: number, nice: number, inner
     let bestLt = 0;
     let bestGt = 0;
     let len = 0;
-    let left = interior ? innerDepth : depth;
+    let left = depth;
     for (;;) {
       if (data[cur + len] === data[pos + len]) {
         len++;
@@ -875,7 +878,23 @@ export function deflateRaw(data: Uint8Array, opt: Options, matches?: Matches): U
     const a = refine(from, to, g3, PROBE, 2 * b + 1);
     const c = refine(from, to, g12, PROBE, 2 * b + 2);
     const w = a.bits <= c.bits ? a : c;
-    const best = refine(from, to, w.best, Math.max(0, opt.iterations - PROBE), 2 * b + 3).best;
+    const r = refine(from, to, w.best, Math.max(0, opt.iterations - PROBE), 2 * b + 3);
+    let best = r.best;
+    let bestBits = r.bits;
+    for (let pass = 0; pass < EXACT; pass++) {
+      // A pass priced by the code the best parse would be written with (whole bits, not entropy).
+      histogram(best, 0, best.size, ll, d);
+      const code = dynamicCode(ll, d);
+      for (let i = 0; i < 256; i++) litCost[i] = code.ll[i] || 16;
+      for (let L = 3; L <= 258; L++) lenCost[L] = (code.ll[LEN_SYM[L]] || 16) + LEN_EB[L];
+      for (let dd = 1; dd <= 32768; dd++) distCost[dd] = (code.dl[DIST_SYM[dd]] || 16) + DEXT[DIST_SYM[dd]];
+      const cur = new Lz();
+      shortestPath(data, m, from, to, litCost, lenCost, distCost, cur);
+      const bits = exactBits(cur, 0, cur.size);
+      if (bits >= bestBits) break;
+      best = cur;
+      bestBits = bits;
+    }
     all.append(best);
     blockItems.push(all.size);
   }

@@ -1,5 +1,5 @@
 // The search: the colour forms that hold the image exactly, the row filters, and the deflate stream of the winner.
-import { deflateRawSync, deflateSync } from 'node:zlib';
+import { deflateRawSync, deflateSync, inflateSync } from 'node:zlib';
 import { adler32, filterRow, writePng } from './png.ts';
 import { deflateRaw, zlibOf } from './deflate.ts';
 
@@ -115,26 +115,53 @@ export function filtered(f: Form, width: number, height: number, choice: number 
   return raw;
 }
 
-export type Settings = { iterations: number; depth: number; dump?: (raw: Uint8Array, ct: number) => void };
-export const DEFAULTS: Settings = { iterations: 4, depth: 512 };
+/**
+ * The effort: the filter choices screened and the deflate's iterations and match-tree depth, at full effort and at the
+ * light effort a photo-heavy image gets (`heavy`, when zlib writes its unfiltered form in at least `heavyBytes`).
+ * Points per byte saved fall as an image's size grows, and such images gain little from effort (measured: under 0.7%
+ * of their bytes, about 2 points of 1000 each) while costing the most time, so the light effort keeps the set's wall
+ * low wherever the draw lands, by work, not by the clock.
+ */
+export type Effort = { iterations: number; depth: number; choices: (number | string)[] };
+export type Settings = { full: Effort; heavy: Effort; heavyBytes: number; dump?: (raw: Uint8Array, ct: number) => void };
+export const DEFAULTS: Settings = {
+  full: { iterations: 4, depth: 512, choices: [0, 'brute', 'brute70'] },
+  heavy: { iterations: 2, depth: 128, choices: [0, 'brute'] },
+  heavyBytes: 600_000,
+};
 
 /** The smallest PNG this entry finds for the image. */
 export function squeeze(rgba: Uint8Array, width: number, height: number, set: Settings = DEFAULTS): Uint8Array {
   // Screen every form and filter choice by zlib, then write the winner with the optimal-parsing deflate.
-  let best: { f: Form; raw: Uint8Array; bytes: number } | null = null;
+  let best: { f: Form; raw: Uint8Array; bytes: number; effort: Effort } | null = null;
   for (const f of formsOf(rgba)) {
-    // On these screenshots only two choices ever win (measured over 24 drawn images): every row unfiltered, or
-    // brute force; zlib at level 6 ranks them as level 9 does.
-    const choices: (number | string)[] = f.palette ? [0] : [0, 'brute', 'brute70'];
-    for (const c of choices) {
+    // On these screenshots only these choices win (measured over 24 drawn images): every row unfiltered, or brute
+    // force, plain or leaning to unfiltered rows; zlib at level 6 ranks them as level 9 does. Palette indices stay
+    // unfiltered. The unfiltered choice goes first: its bytes say whether the image is heavy.
+    const extra = 12 * ((f.plte ? 1 : 0) + (f.trns ? 1 : 0)) + (f.plte ? f.plte.length : 0) + (f.trns ? f.trns.length : 0);
+    const raw0 = filtered(f, width, height, 0);
+    const bytes0 = deflateSync(raw0, { level: 6, memLevel: 9 }).length + extra;
+    const effort = !f.palette && bytes0 >= set.heavyBytes ? set.heavy : set.full;
+    if (best === null || bytes0 < best.bytes) best = { f, raw: raw0, bytes: bytes0, effort };
+    if (f.palette) continue;
+    for (const c of effort.choices) {
+      if (c === 0) continue;
       const raw = filtered(f, width, height, c);
-      const bytes = deflateSync(raw, { level: 6, memLevel: 9 }).length + (f.plte ? 12 + f.plte.length : 0) + (f.trns ? 12 + f.trns.length : 0);
-      if (best === null || bytes < best.bytes) best = { f, raw, bytes };
+      const bytes = deflateSync(raw, { level: 6, memLevel: 9 }).length + extra;
+      if (bytes < best.bytes) best = { f, raw, bytes, effort };
     }
   }
-  const { f, raw } = best!;
+  const { f, raw, effort } = best!;
   set.dump?.(raw, f.ct);
-  const z = zlibOf(deflateRaw(raw, { iterations: set.iterations, maxChain: set.depth, nice: 258, maxBlocks: 30 }), adler32(raw));
+  let z = zlibOf(deflateRaw(raw, { iterations: effort.iterations, maxChain: effort.depth, nice: 258, maxBlocks: 30 }), adler32(raw));
+  // Should the stream not inflate back to exactly the data, zlib's own stream of it.
+  let back: Uint8Array | null = null;
+  try {
+    back = inflateSync(z);
+  } catch {
+    back = null;
+  }
+  if (back === null || Buffer.compare(back, raw) !== 0) z = new Uint8Array(deflateSync(raw, { level: 9, memLevel: 9 }));
   return writePng(width, height, f.ct, f.plte, f.trns, z);
 }
 

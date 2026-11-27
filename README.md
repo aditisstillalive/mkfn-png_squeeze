@@ -9,4 +9,27 @@ Entry for the make.fun bounty *Squeeze screenshots into the smallest PNG* (png-s
 `main.ts` (Node 22, no dependencies) re-encodes each 1280x720 screenshot under `/input/<id>/image.png` losslessly
 as the smallest PNG it can find and writes it to `/output/<id>/image.png`.
 
+## How it works
+
+- **Colour form** (`squeeze.ts`): a palette (transparent entries first) when the image has at most 256 colours and is
+  not opaque grey; grey (type 0) for opaque grey; otherwise RGB or RGBA.
+- **Row filters**: palette indices are written unfiltered. Other forms screen three choices by zlib at level 6:
+  every row unfiltered, per-row brute force (each row's five filters compressed by zlib after the 32 KiB before it), and
+  the same brute force with the unfiltered row weighed at 0.7 (keeps rows unfiltered where the image repeats across
+  rows). On drawn screenshots no other choice (fixed Sub/Up/Average/Paeth, minimum sum) ever won.
+- **Deflate** (`deflate.ts`, written for this entry): an optimal-parsing encoder in the manner of zopfli.
+  - A binary-tree match finder (as libdeflate's) caches every position's matches once. Inside a long (258-byte) match
+    the positions still enter the tree, and their matches are kept as full-length-only edges, so the parse stays cheap.
+  - Blocks are split on a greedy parse with prefix-sum histograms (up to 30 blocks), then each block's parse is the
+    shortest path under a bit-cost model, iterated. Two starts are probed (a greedy parse and a greedy parse of long
+    matches only, which converges far faster on photo-like data) and the better one is refined, then one last pass is
+    priced by the block's actual Huffman code lengths.
+  - Code lengths are length-limited (Huffman, package-merge when past 15 bits), with zopfli's run-length-friendly
+    variant and the cheapest of the eight header encodings; fixed codes are used when smaller.
+- **Safety**: every output is decoded and compared with the input pixels; on any mismatch the image is written as a
+  plain RGBA/Paeth/zlib PNG instead.
+
+Everything is bounded by work, never by the clock, so two runs write the same bytes. About 30 s for a set of 8 on a
+2016 laptop core.
+
 License: MIT.
