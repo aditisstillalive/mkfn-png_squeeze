@@ -18,8 +18,8 @@ export function formsOf(rgba: Uint8Array): Form[] {
     if (counts.size <= 256) counts.set(u32[i], (counts.get(u32[i]) ?? 0) + 1);
   }
   const forms: Form[] = [];
-  // A palette, unless the image is opaque grey (grey samples are its palette already). Written unfiltered (the screen
-  // shows filters never pay on palette indices here), its order changes only tRNS: transparent entries first, then by count.
+  // A palette, unless the image is opaque grey (grey samples are its palette already): transparent entries first (for
+  // a short tRNS), then by count.
   if (counts.size <= 256 && !(grey && opaque)) {
     // The colour words are little-endian (r in the low byte), as on every platform Node runs on here.
     const e = [...counts.entries()]
@@ -114,17 +114,25 @@ export function filtered(f: Form, width: number, height: number, choice: number 
  * low wherever the draw lands, by work, not by the clock.
  */
 export type Effort = { iterations: number; depth: number; stride: number; polish: number; longStart: boolean; choices: (number | string)[] };
-export type Settings = { full: Effort; heavy: Effort; heavyBytes: number; dump?: (raw: Uint8Array, ct: number) => void };
+export type Settings = { full: Effort; heavy: Effort; heavyBytes: number; paletteChoices: (number | string)[]; dump?: (raw: Uint8Array, ct: number) => void };
 export const DEFAULTS: Settings = {
-  full: { iterations: 3, depth: 512, stride: 0, polish: 0, longStart: true, choices: [0, 'brute', 'brute70'] },
+  full: { iterations: 3, depth: 512, stride: 0, polish: 0, longStart: true, choices: [0, 'brute', 'brute70', 'brute50'] },
   heavy: { iterations: 2, depth: 128, stride: 0, polish: 0, longStart: true, choices: [0, 'brute'] },
   heavyBytes: 400_000,
+  paletteChoices: [0, 'brute90', 'brute80', 'brute70', 'brute50'],
 };
 
 /** The rows of the filtered data in every other band of SAMPLE_BAND rows: what the estimate ranks candidates on. */
 const SAMPLE_BAND = 24;
-/** The match-tree depth of the estimate. */
+/**
+ * The match-tree depth of the estimate: on every other band for the larger forms, on all of a palette's indices
+ * (a byte a pixel, and a palette's filters differ by less: the sampled, shallow estimate misranks them by up to 3%).
+ */
 const ESTIMATE_DEPTH = 16;
+const PALETTE_ESTIMATE_DEPTH = 512;
+/** A palette's candidates are first estimated at this depth; the best PALETTE_DEEP of them then at full depth. */
+const PALETTE_QUICK_DEPTH = 64;
+const PALETTE_DEEP = 3;
 /** Candidates within this share of the best zlib size are ranked by the estimate of this entry's own deflate. */
 const NEAR = 1.03;
 
@@ -147,15 +155,14 @@ export function squeeze(rgba: Uint8Array, width: number, height: number, set: Se
   const cands: Cand[] = [];
   for (const f of formsOf(rgba)) {
     // On these screenshots only these choices win (measured over 24 drawn images): every row unfiltered, or brute
-    // force, plain or leaning to unfiltered rows. Palette indices stay unfiltered. The unfiltered choice goes first:
-    // its bytes say whether the image is heavy.
+    // force, plain or leaning to unfiltered rows (on palette indices too: up to 21% smaller than unfiltered). The
+    // unfiltered choice goes first: its bytes say whether the image is heavy.
     const extra = 12 * ((f.plte ? 1 : 0) + (f.trns ? 1 : 0)) + (f.plte ? f.plte.length : 0) + (f.trns ? f.trns.length : 0);
     const raw0 = filtered(f, width, height, 0);
     const bytes0 = deflateSync(raw0, { level: 6, memLevel: 9 }).length + extra;
     const effort = !f.palette && bytes0 >= set.heavyBytes ? set.heavy : set.full;
     cands.push({ f, raw: raw0, bytes: bytes0, effort });
-    if (f.palette) continue;
-    for (const c of effort.choices) {
+    for (const c of f.palette ? set.paletteChoices : effort.choices) {
       if (c === 0) continue;
       const raw = filtered(f, width, height, c);
       cands.push({ f, raw, bytes: deflateSync(raw, { level: 6, memLevel: 9 }).length + extra, effort });
@@ -164,13 +171,25 @@ export function squeeze(rgba: Uint8Array, width: number, height: number, set: Se
   let best = cands.reduce((a, c) => (c.bytes < a.bytes ? c : a));
   const near = cands.filter((c) => c.bytes <= best.bytes * NEAR);
   if (near.length > 1 && best.effort === set.full) {
-    let bestBits = Infinity;
-    for (const c of near) {
-      const extra = 12 * ((c.f.plte ? 1 : 0) + (c.f.trns ? 1 : 0)) + (c.f.plte ? c.f.plte.length : 0) + (c.f.trns ? c.f.trns.length : 0);
-      const bits = estimateBits(sampled(c.raw, width * c.f.bpp + 1, height), ESTIMATE_DEPTH) + 4 * extra; // half the rows: half the palette's share
-      if (bits < bestBits) {
-        bestBits = bits;
-        best = c;
+    const extraOf = (f: Form): number => 12 * ((f.plte ? 1 : 0) + (f.trns ? 1 : 0)) + (f.plte ? f.plte.length : 0) + (f.trns ? f.trns.length : 0);
+    // First a quick estimate of each; then, when a palette leads, a deep one of the three palette candidates first.
+    const quick = near
+      .map((c) => ({
+        c,
+        bits: c.f.palette
+          ? estimateBits(c.raw, PALETTE_QUICK_DEPTH) + 8 * extraOf(c.f)
+          : estimateBits(sampled(c.raw, width * c.f.bpp + 1, height), ESTIMATE_DEPTH) + 4 * extraOf(c.f), // half the rows: half the extra
+      }))
+      .sort((x, y) => x.bits - y.bits);
+    best = quick[0].c;
+    if (best.f.palette) {
+      let bestBits = Infinity;
+      for (const { c } of quick.filter((q) => q.c.f.palette).slice(0, PALETTE_DEEP)) {
+        const bits = estimateBits(c.raw, PALETTE_ESTIMATE_DEPTH) + 8 * extraOf(c.f);
+        if (bits < bestBits) {
+          bestBits = bits;
+          best = c;
+        }
       }
     }
   }
