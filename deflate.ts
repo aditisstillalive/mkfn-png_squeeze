@@ -29,6 +29,9 @@ const DIST_SYM = new Uint8Array(32769);
 for (let s = 0; s < 30; s++) for (let d = DBASE[s]; d < DBASE[s] + (1 << DEXT[s]) && d <= 32768; d++) DIST_SYM[d] = s;
 
 const WINDOW = 32768;
+/** The shortest match the second start's greedy parse takes, and the iterations tried from each start. */
+const LONG_START = 12;
+const PROBE = 2;
 /** The flag of a cached match that is the tail of a long match found before: the parse tries only its full length. */
 const TAIL = 1 << 24;
 const MAX_MATCH = 258;
@@ -207,7 +210,7 @@ function histogram(lz: Lz, from: number, to: number, ll: Float64Array, d: Float6
 }
 
 /** A greedy parse of data[from, to) from the match cache, a literal kept when the next position's match is longer. */
-function greedy(data: Uint8Array, m: Matches, from: number, to: number, out: Lz): void {
+function greedy(data: Uint8Array, m: Matches, from: number, to: number, out: Lz, minLen: number): void {
   const longest = (p: number): number => {
     const e = m.start[p + 1];
     return e > m.start[p] ? Math.min((m.pool[e - 1] >>> 15) & 511, to - p) : 0;
@@ -215,7 +218,7 @@ function greedy(data: Uint8Array, m: Matches, from: number, to: number, out: Lz)
   let p = from;
   while (p < to) {
     const L = longest(p);
-    if (L >= 3 && !(p + 1 < to && longest(p + 1) > L + 1)) {
+    if (L >= minLen && !(p + 1 < to && longest(p + 1) > L + 1)) {
       out.push(L, (m.pool[m.start[p + 1] - 1] & 0x7fff) + 1);
       p += L;
     } else {
@@ -761,7 +764,7 @@ export function deflateRaw(data: Uint8Array, opt: Options, matches?: Matches): U
   const n = data.length;
   // Split on a greedy parse, then optimise each block's parse on its own costs.
   const g = new Lz();
-  greedy(data, m, 0, n, g);
+  greedy(data, m, 0, n, g, 3);
   const gs = splitPoints(g, opt.maxBlocks);
   // Item indices to byte positions.
   const bytePos: number[] = [0];
@@ -784,23 +787,20 @@ export function deflateRaw(data: Uint8Array, opt: Options, matches?: Matches): U
   const distCost = new Float64Array(32769);
   const ll = new Float64Array(288);
   const d = new Float64Array(32);
-  for (let b = 0; b + 1 < bytePos.length; b++) {
-    const from = bytePos[b];
-    const to = bytePos[b + 1];
-    let cur = new Lz();
-    greedy(data, m, from, to, cur);
-    let best = cur;
-    let bestBits = exactBits(cur, 0, cur.size);
-    histogram(cur, 0, cur.size, ll, d);
+  /** Iterations of the shortest path on data[from, to) from the counts of `start`: the best parse seen. */
+  const refine = (from: number, to: number, start: Lz, iterations: number, seed: number): { best: Lz; bits: number } => {
+    let best = start;
+    let bestBits = exactBits(start, 0, start.size);
+    histogram(start, 0, start.size, ll, d);
     let lastLl = ll.slice();
     let lastD = d.slice();
     let lastBits = Infinity;
-    const rnd = lcg(b + 1);
+    const rnd = lcg(seed);
     let bestLl = ll.slice();
     let bestD = d.slice();
-    for (let it = 0; it < opt.iterations; it++) {
+    for (let it = 0; it < iterations; it++) {
       costsOf(ll, d, litCost, lenCost, distCost);
-      cur = new Lz();
+      const cur = new Lz();
       shortestPath(data, m, from, to, litCost, lenCost, distCost, cur);
       const bits = exactBits(cur, 0, cur.size);
       histogram(cur, 0, cur.size, ll, d);
@@ -828,6 +828,21 @@ export function deflateRaw(data: Uint8Array, opt: Options, matches?: Matches): U
       lastD = d.slice();
       lastBits = bits;
     }
+    return { best, bits: bestBits };
+  };
+  for (let b = 0; b + 1 < bytePos.length; b++) {
+    const from = bytePos[b];
+    const to = bytePos[b + 1];
+    // Two starts: the greedy parse, and a greedy parse of long matches only (the cost model then converges far sooner
+    // on photo-like data, where the optimum is mostly literals). A few iterations from each; the better goes on.
+    const g3 = new Lz();
+    greedy(data, m, from, to, g3, 3);
+    const g12 = new Lz();
+    greedy(data, m, from, to, g12, LONG_START);
+    const a = refine(from, to, g3, PROBE, 2 * b + 1);
+    const c = refine(from, to, g12, PROBE, 2 * b + 2);
+    const w = a.bits <= c.bits ? a : c;
+    const best = refine(from, to, w.best, Math.max(0, opt.iterations - PROBE), 2 * b + 3).best;
     all.append(best);
     blockItems.push(all.size);
   }

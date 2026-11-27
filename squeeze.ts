@@ -110,7 +110,7 @@ export function filtered(f: Form, width: number, height: number, choice: number 
 }
 
 export type Settings = { iterations: number; depth: number; dump?: (raw: Uint8Array, ct: number) => void };
-export const DEFAULTS: Settings = { iterations: 8, depth: 512 };
+export const DEFAULTS: Settings = { iterations: 6, depth: 512 };
 
 /** The smallest PNG this entry finds for the image. */
 export function squeeze(rgba: Uint8Array, width: number, height: number, set: Settings = DEFAULTS): Uint8Array {
