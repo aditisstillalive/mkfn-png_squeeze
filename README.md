@@ -14,8 +14,8 @@ as the smallest PNG it can find and writes it to `/output/<id>/image.png`.
 - **Colour form** (`squeeze.ts`): a palette (transparent entries first) when the image has at most 256 colours and is
   not opaque grey; grey (type 0) for opaque grey; otherwise RGB or RGBA.
 - **Row filters**: palette indices screen unfiltered rows and brute force weighed toward unfiltered rows at 90, 80, 70
-  and 50% (on one drawn flat screenshot 21% smaller than unfiltered); ranked by a quick estimate of every candidate,
-  then a full-depth one of the best three. Other forms screen four choices by zlib at level 6:
+  and 50% (on one drawn flat screenshot 21% smaller than unfiltered); the best three by a quick estimate are all
+  written and the smallest kept. Other forms screen four choices by zlib at level 6:
   every row unfiltered, per-row brute force (each row's five filters compressed by zlib after the 32 KiB before it), and
   the same brute force with the unfiltered row weighed at 0.7 or 0.5 (keeps rows unfiltered where the image repeats
   across rows). On drawn screenshots no other choice (fixed Sub/Up/Average/Paeth, minimum sum) ever won. zlib only screens:
@@ -27,7 +27,9 @@ as the smallest PNG it can find and writes it to `/output/<id>/image.png`.
   - Blocks are split on a greedy parse with prefix-sum histograms (up to 30 blocks), then each block's parse is the
     shortest path under a bit-cost model, iterated. Two starts are probed (a greedy parse and a greedy parse of long
     matches only, which converges far faster on photo-like data) and the better one is refined, then one last pass is
-    priced by the block's actual Huffman code lengths.
+    priced by the block's actual Huffman code lengths. Every eighth position inside a long match keeps all its match
+    lengths (so the parse can end a long match there), and the final blocks are re-parsed on their own costs and split
+    again.
   - Code lengths are length-limited (Huffman, package-merge when past 15 bits), with zopfli's run-length-friendly
     variant and the cheapest of the eight header encodings; fixed codes are used when smaller.
 - **WebAssembly core** (`wasm/src/lib.rs`, built by `wasm/build.sh` into `core-wasm.ts`, loaded by `core.ts`): the match
@@ -37,7 +39,7 @@ as the smallest PNG it can find and writes it to `/output/<id>/image.png`.
 - **Safety**: every output is decoded and compared with the input pixels; on any mismatch the image is written as a
   plain RGBA/Paeth/zlib PNG instead.
 
-Everything is bounded by work, never by the clock, so two runs write the same bytes. About 33 s for a set of 8 on a
+Everything is bounded by work, never by the clock, so two runs write the same bytes. About 34 s for a set of 8 on a
 2016 laptop core.
 
 License: MIT.

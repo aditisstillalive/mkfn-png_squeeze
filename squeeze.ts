@@ -153,23 +153,19 @@ export function filtered(f: Form, width: number, height: number, choice: number 
 export type Effort = { iterations: number; depth: number; stride: number; polish: number; longStart: boolean; choices: (number | string)[] };
 export type Settings = { full: Effort; heavy: Effort; heavyBytes: number; paletteChoices: (number | string)[]; dump?: (raw: Uint8Array, ct: number) => void };
 export const DEFAULTS: Settings = {
-  full: { iterations: 3, depth: 512, stride: 0, polish: 0, longStart: true, choices: [0, 'brute', 'brute70', 'brute50'] },
-  heavy: { iterations: 2, depth: 128, stride: 0, polish: 0, longStart: true, choices: [0, 'brute'] },
+  full: { iterations: 3, depth: 512, stride: 8, polish: 1, longStart: true, choices: [0, 'brute', 'brute70'] },
+  heavy: { iterations: 2, depth: 128, stride: 8, polish: 1, longStart: true, choices: [0, 'brute'] },
   heavyBytes: 400_000,
   paletteChoices: [0, 'brute90', 'brute80', 'brute70', 'brute50'],
 };
 
 /** The rows of the filtered data in every other band of SAMPLE_BAND rows: what the estimate ranks candidates on. */
 const SAMPLE_BAND = 24;
-/**
- * The match-tree depth of the estimate: on every other band for the larger forms, on all of a palette's indices
- * (a byte a pixel, and a palette's filters differ by less: the sampled, shallow estimate misranks them by up to 3%).
- */
+/** The match-tree depth of the estimate: on every other band for the larger forms, on all of a palette's indices. */
 const ESTIMATE_DEPTH = 16;
-const PALETTE_ESTIMATE_DEPTH = 512;
-/** A palette's candidates are first estimated at this depth; the best PALETTE_DEEP of them then at full depth. */
-const PALETTE_QUICK_DEPTH = 64;
-const PALETTE_DEEP = 3;
+const PALETTE_QUICK_DEPTH = 16;
+/** The palette candidates written in full, the best of the quick estimate (it ranks the best within its first three). */
+const PALETTE_FINAL = 3;
 /** Candidates within this share of the best zlib size are ranked by the estimate of this entry's own deflate. */
 const NEAR = 1.03;
 
@@ -204,9 +200,11 @@ export function squeeze(rgba: Uint8Array, width: number, height: number, set: Se
   }
   let best = cands.reduce((a, c) => (c.bytes < a.bytes ? c : a));
   const near = cands.filter((c) => c.bytes <= best.bytes * NEAR);
+  let finalists = [best];
   if (near.length > 1 && best.effort === set.full) {
     const extraOf = (f: Form): number => 12 * ((f.plte ? 1 : 0) + (f.trns ? 1 : 0)) + (f.plte ? f.plte.length : 0) + (f.trns ? f.trns.length : 0);
-    // First a quick estimate of each; then, when a palette leads, a deep one of the three palette candidates first.
+    // A quick estimate of each; when a palette leads, the best PALETTE_FINAL palette candidates are all written and
+    // the smallest kept (a palette's filters differ by little, and the estimates misrank them by up to 3%).
     const quick = near
       .map((c) => ({
         c,
@@ -215,22 +213,20 @@ export function squeeze(rgba: Uint8Array, width: number, height: number, set: Se
           : estimateBits(sampled(c.raw, width * c.f.bpp + 1, height), ESTIMATE_DEPTH) + 4 * extraOf(c.f), // half the rows: half the extra
       }))
       .sort((x, y) => x.bits - y.bits);
-    best = quick[0].c;
-    if (best.f.palette) {
-      let bestBits = Infinity;
-      for (const { c } of quick.filter((q) => q.c.f.palette).slice(0, PALETTE_DEEP)) {
-        const bits = estimateBits(c.raw, PALETTE_ESTIMATE_DEPTH) + 8 * extraOf(c.f);
-        if (bits < bestBits) {
-          bestBits = bits;
-          best = c;
-        }
-      }
-    }
+    finalists = quick[0].c.f.palette ? quick.filter((q) => q.c.f.palette).slice(0, PALETTE_FINAL).map((q) => q.c) : [quick[0].c];
   }
-  const { f, raw, effort } = best;
+  let out: Uint8Array | null = null;
+  for (const c of finalists) {
+    const png = encode(c.f, c.raw, c.effort, width, height, set);
+    if (out === null || png.length < out.length) out = png;
+  }
+  return out!;
+}
+
+/** The PNG of one candidate, its data written by the optimal-parsing deflate (zlib's, should that not inflate back). */
+function encode(f: Form, raw: Uint8Array, effort: Effort, width: number, height: number, set: Settings): Uint8Array {
   set.dump?.(raw, f.ct);
   let z = zlibOf(deflateRaw(raw, { iterations: effort.iterations, maxChain: effort.depth, nice: 258, maxBlocks: 30, stride: effort.stride, polish: effort.polish, longStart: effort.longStart }), adler32(raw));
-  // Should the stream not inflate back to exactly the data, zlib's own stream of it.
   let back: Uint8Array | null = null;
   try {
     back = inflateSync(z);
