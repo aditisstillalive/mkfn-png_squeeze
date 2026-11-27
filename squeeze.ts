@@ -21,30 +21,23 @@ export function formsOf(rgba: Uint8Array): Form[] {
   // A palette, unless the image is opaque grey (grey samples are its palette already). Written unfiltered (the screen
   // shows filters never pay on palette indices here), its order changes only tRNS: transparent entries first, then by count.
   if (counts.size <= 256 && !(grey && opaque)) {
-    const cols = [...counts.entries()].map(([w, c]) => ({ w, c, r: w & 255, g: (w >>> 8) & 255, b: (w >>> 16) & 255, a: w >>> 24 }));
-    const lum = (x: { r: number; g: number; b: number }) => 299 * x.r + 587 * x.g + 114 * x.b;
-    for (const order of ['count']) {
-      const e = [...cols].sort((x, y) => {
-        const tx = x.a === 255 ? 1 : 0;
-        const ty = y.a === 255 ? 1 : 0;
-        if (tx !== ty) return tx - ty;
-        if (order === 'lum') return lum(x) - lum(y) || x.w - y.w;
-        return y.c - x.c || x.w - y.w;
-      });
-      const index = new Map(e.map((c, i) => [c.w, i]));
-      const plte = new Uint8Array(e.length * 3);
-      let nt = 0;
-      e.forEach((c, i) => {
-        plte[i * 3] = c.r;
-        plte[i * 3 + 1] = c.g;
-        plte[i * 3 + 2] = c.b;
-        if (c.a !== 255) nt = i + 1;
-      });
-      const trns = nt === 0 ? null : Uint8Array.from(e.slice(0, nt), (c) => c.a);
-      const idx = new Uint8Array(n);
-      for (let i = 0; i < n; i++) idx[i] = index.get(u32[i])!;
-      forms.push({ ct: 3, bpp: 1, samples: idx, plte, trns, palette: true });
-    }
+    // The colour words are little-endian (r in the low byte), as on every platform Node runs on here.
+    const e = [...counts.entries()]
+      .map(([w, c]) => ({ w, c, r: w & 255, g: (w >>> 8) & 255, b: (w >>> 16) & 255, a: w >>> 24 }))
+      .sort((x, y) => (x.a === 255 ? 1 : 0) - (y.a === 255 ? 1 : 0) || y.c - x.c || x.w - y.w);
+    const index = new Map(e.map((c, i) => [c.w, i]));
+    const plte = new Uint8Array(e.length * 3);
+    let nt = 0;
+    e.forEach((c, i) => {
+      plte[i * 3] = c.r;
+      plte[i * 3 + 1] = c.g;
+      plte[i * 3 + 2] = c.b;
+      if (c.a !== 255) nt = i + 1;
+    });
+    const trns = nt === 0 ? null : Uint8Array.from(e.slice(0, nt), (c) => c.a);
+    const idx = new Uint8Array(n);
+    for (let i = 0; i < n; i++) idx[i] = index.get(u32[i])!;
+    forms.push({ ct: 3, bpp: 1, samples: idx, plte, trns, palette: true });
     if (!grey) return forms;
   }
   const ct = grey ? (opaque ? 0 : 4) : opaque ? 2 : 6;
@@ -70,8 +63,8 @@ const BRUTE_LEVEL = 4;
 const BRUTE_CONTEXT = 32768;
 
 /**
- * The filtered data, each row behind its filter byte: a fixed filter (0 to 4) for every row, or per row the one with
- * the least sum of absolute values ('minsum') or the one zlib writes in the fewest bytes after the data before it ('brute').
+ * The filtered data, each row behind its filter byte: a fixed filter (0 to 4) for every row, or per row the one zlib
+ * writes in the fewest bytes after the data before it ('brute', or 'brute70' leaning to unfiltered rows).
  */
 export function filtered(f: Form, width: number, height: number, choice: number | string): Uint8Array {
   const stride = width * f.bpp;
@@ -99,12 +92,8 @@ export function filtered(f: Form, width: number, height: number, choice: number 
     for (let t = 0; t < 5; t++) {
       const r = trial[t];
       filterRow(t, cur, prev, f.bpp, r.subarray(1));
-      let cost = 0;
-      if (choice === 'minsum') for (let x = 1; x <= stride; x++) cost += r[x] < 128 ? r[x] : 256 - r[x];
-      else {
-        cost = deflateRawSync(r, before.length === 0 ? { level: BRUTE_LEVEL, memLevel: 9 } : { level: BRUTE_LEVEL, memLevel: 9, dictionary: before }).length;
-        if (t === 0) cost *= zeroWeight;
-      }
+      let cost = deflateRawSync(r, before.length === 0 ? { level: BRUTE_LEVEL, memLevel: 9 } : { level: BRUTE_LEVEL, memLevel: 9, dictionary: before }).length;
+      if (t === 0) cost *= zeroWeight;
       if (cost < best) {
         best = cost;
         type = t;

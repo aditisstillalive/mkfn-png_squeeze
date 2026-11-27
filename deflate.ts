@@ -80,8 +80,8 @@ export function findMatches(data: Uint8Array, depth: number, nice: number): Matc
   for (let pos = 0; pos < n; pos++) {
     start[pos] = np;
     const maxLen = Math.min(MAX_MATCH, n - pos);
-    // Inside a long match the tail of that match is this position's one match (flagged: the parse takes it whole); the
-    // position still goes into the tree, its matches unrecorded.
+    // Inside a long match ("interior"): the position still goes into the tree, and what it finds, with the long
+    // match's own tail, is recorded flagged TAIL (the parse takes each whole), so the parse there stays cheap.
     const interior = skip > 0;
     const flag = interior ? TAIL : 0;
     if (interior) {
@@ -93,7 +93,10 @@ export function findMatches(data: Uint8Array, depth: number, nice: number): Matc
         // Too near the end for the tree: a length-3 match from the hash table alone.
         const h3 = Math.imul((data[pos] << 16) | (data[pos + 1] << 8) | data[pos + 2], 0x9e3779b1) >>> (32 - H3);
         const c3 = head3[h3];
-        if (pos - c3 <= WINDOW && data[c3] === data[pos] && data[c3 + 1] === data[pos + 1] && data[c3 + 2] === data[pos + 2]) { if (np === pool.length) pool = grow(pool); pool[np++] = flag | (3 << 15) | (pos - c3 - 1); }
+        if (pos - c3 <= WINDOW && data[c3] === data[pos] && data[c3 + 1] === data[pos + 1] && data[c3 + 2] === data[pos + 2]) {
+          if (np === pool.length) pool = grow(pool);
+          pool[np++] = flag | (3 << 15) | (pos - c3 - 1);
+        }
       }
       continue;
     }
@@ -104,7 +107,8 @@ export function findMatches(data: Uint8Array, depth: number, nice: number): Matc
     let best = 2;
     if (!interior && c3 > cutoff && data[c3] === data[pos] && data[c3 + 1] === data[pos + 1] && data[c3 + 2] === data[pos + 2]) {
       best = 3;
-      { if (np === pool.length) pool = grow(pool); pool[np++] = (3 << 15) | (pos - c3 - 1); }
+      if (np === pool.length) pool = grow(pool);
+      pool[np++] = (3 << 15) | (pos - c3 - 1);
     }
     const h4 = Math.imul(w4[pos], 0x9e3779b1) >>> (32 - H4);
     let cur = head4[h4];
@@ -115,7 +119,10 @@ export function findMatches(data: Uint8Array, depth: number, nice: number): Matc
     if (cur <= cutoff) {
       child[ltSlot] = -WINDOW - 1;
       child[gtSlot] = -WINDOW - 1;
-      if (interior && skipLen >= 3) { if (np === pool.length) pool = grow(pool); pool[np++] = TAIL | (skipLen << 15) | (skipDist - 1); }
+      if (interior && skipLen >= 3) {
+        if (np === pool.length) pool = grow(pool);
+        pool[np++] = TAIL | (skipLen << 15) | (skipDist - 1);
+      }
       continue;
     }
     let bestLt = 0;
@@ -136,7 +143,8 @@ export function findMatches(data: Uint8Array, depth: number, nice: number): Matc
         }
         if (len > best) {
           best = len;
-          { if (np === pool.length) pool = grow(pool); pool[np++] = flag | (len << 15) | (pos - cur - 1); }
+          if (np === pool.length) pool = grow(pool);
+          pool[np++] = flag | (len << 15) | (pos - cur - 1);
         }
         if (len >= niceHere) {
           child[ltSlot] = child[2 * (cur & MASK)];
@@ -163,7 +171,10 @@ export function findMatches(data: Uint8Array, depth: number, nice: number): Matc
         break;
       }
     }
-    if (interior && skipLen > best && skipLen >= 3) { if (np === pool.length) pool = grow(pool); pool[np++] = TAIL | (skipLen << 15) | (skipDist - 1); }
+    if (interior && skipLen > best && skipLen >= 3) {
+      if (np === pool.length) pool = grow(pool);
+      pool[np++] = TAIL | (skipLen << 15) | (skipDist - 1);
+    }
     if (best >= nice) {
       skip = best - 1;
       skipLen = best;
@@ -785,15 +796,6 @@ function exactBits(lz: Lz, from: number, to: number): number {
 
 export type Options = { iterations: number; maxChain: number; nice: number; maxBlocks: number };
 
-/** A small deterministic generator (for zopfli's random restarts of the cost model). */
-function lcg(seed: number): () => number {
-  let s = seed >>> 0;
-  return () => {
-    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
-    return s;
-  };
-}
-
 /** The raw deflate stream of data. */
 export function deflateRaw(data: Uint8Array, opt: Options, matches?: Matches): Uint8Array {
   const m = matches ?? findMatches(data, opt.maxChain, opt.nice);
@@ -823,17 +825,14 @@ export function deflateRaw(data: Uint8Array, opt: Options, matches?: Matches): U
   const distCost = new Float64Array(32769);
   const ll = new Float64Array(288);
   const d = new Float64Array(32);
-  /** Iterations of the shortest path on data[from, to) from the counts of `start`: the best parse seen. */
-  const refine = (from: number, to: number, start: Lz, iterations: number, seed: number): { best: Lz; bits: number } => {
+  /**
+   * Iterations of the shortest path on data[from, to), each priced by the counts of the parse before it (the first by
+   * those of `start`): the best parse seen and its bits.
+   */
+  const refine = (from: number, to: number, start: Lz, iterations: number): { best: Lz; bits: number } => {
     let best = start;
     let bestBits = exactBits(start, 0, start.size);
     histogram(start, 0, start.size, ll, d);
-    let lastLl = ll.slice();
-    let lastD = d.slice();
-    let lastBits = Infinity;
-    const rnd = lcg(seed);
-    let bestLl = ll.slice();
-    let bestD = d.slice();
     for (let it = 0; it < iterations; it++) {
       costsOf(ll, d, litCost, lenCost, distCost);
       const cur = new Lz();
@@ -843,26 +842,7 @@ export function deflateRaw(data: Uint8Array, opt: Options, matches?: Matches): U
       if (bits < bestBits) {
         bestBits = bits;
         best = cur;
-        bestLl = ll.slice();
-        bestD = d.slice();
       }
-      if (it > 5) {
-        // Mix in the last counts (half weight), as zopfli does, to damp oscillation.
-        for (let i = 0; i < 288; i++) ll[i] += lastLl[i] * 0.5;
-        for (let i = 0; i < 32; i++) d[i] += lastD[i] * 0.5;
-        ll[256] = 1;
-      }
-      if (it > 5 && bits === lastBits) {
-        // Stuck: restart from the best counts, randomly perturbed.
-        ll.set(bestLl);
-        d.set(bestD);
-        for (let i = 0; i < 286; i++) if ((rnd() >>> 4) % 3 === 0) ll[i] = ll[(rnd() >>> 4) % 286];
-        for (let i = 0; i < 30; i++) if ((rnd() >>> 4) % 3 === 0) d[i] = d[(rnd() >>> 4) % 30];
-        ll[256] = 1;
-      }
-      lastLl = ll.slice();
-      lastD = d.slice();
-      lastBits = bits;
     }
     return { best, bits: bestBits };
   };
@@ -875,10 +855,10 @@ export function deflateRaw(data: Uint8Array, opt: Options, matches?: Matches): U
     greedy(data, m, from, to, g3, 3);
     const g12 = new Lz();
     greedy(data, m, from, to, g12, LONG_START);
-    const a = refine(from, to, g3, PROBE, 2 * b + 1);
-    const c = refine(from, to, g12, PROBE, 2 * b + 2);
+    const a = refine(from, to, g3, PROBE);
+    const c = refine(from, to, g12, PROBE);
     const w = a.bits <= c.bits ? a : c;
-    const r = refine(from, to, w.best, Math.max(0, opt.iterations - PROBE), 2 * b + 3);
+    const r = refine(from, to, w.best, Math.max(0, opt.iterations - PROBE));
     let best = r.best;
     let bestBits = r.bits;
     for (let pass = 0; pass < EXACT; pass++) {
@@ -901,7 +881,7 @@ export function deflateRaw(data: Uint8Array, opt: Options, matches?: Matches): U
   // Split the optimised parse again and write it.
   const fs = splitPoints(all, opt.maxBlocks);
   const bounds = [0, ...fs, all.size];
-  // Keep the second split only if it is not worse than the first.
+  // The second split is kept only when it writes fewer bits than the first.
   let total2 = 0;
   for (let i = 0; i + 1 < bounds.length; i++) total2 += exactBits(all, bounds[i], bounds[i + 1]);
   let total1 = 0;
@@ -909,7 +889,6 @@ export function deflateRaw(data: Uint8Array, opt: Options, matches?: Matches): U
   const use = total2 < total1 ? bounds : blockItems;
   const w = new Bits(Math.max(1024, n >> 3));
   for (let i = 0; i + 1 < use.length; i++) writeBlock(w, all, use[i], use[i + 1], i + 2 === use.length);
-  if (use.length < 2) writeBlock(w, all, 0, 0, true);
   return w.bytes();
 }
 
