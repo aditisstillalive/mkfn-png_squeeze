@@ -6,7 +6,7 @@
 
 Entry for the make.fun bounty *Squeeze screenshots into the smallest PNG* (png-squeeze-01-run-20261127).
 
-`main.ts` (Node 22, no dependencies) re-encodes each 1280x720 screenshot under `/input/<id>/image.png` losslessly
+`main.ts` (Node 22, no dependencies; an inlined WebAssembly core) re-encodes each 1280x720 screenshot under `/input/<id>/image.png` losslessly
 as the smallest PNG it can find and writes it to `/output/<id>/image.png`.
 
 ## How it works
@@ -28,10 +28,14 @@ as the smallest PNG it can find and writes it to `/output/<id>/image.png`.
     priced by the block's actual Huffman code lengths.
   - Code lengths are length-limited (Huffman, package-merge when past 15 bits), with zopfli's run-length-friendly
     variant and the cheapest of the eight header encodings; fixed codes are used when smaller.
+- **WebAssembly core** (`wasm/src/lib.rs`, built by `wasm/build.sh` into `core-wasm.ts`, loaded by `core.ts`): the match
+  finder and the shortest path, written for this entry in Rust (no dependencies, `no_std`) as step-for-step twins of
+  the TypeScript ones in `deflate.ts`, so the output is the same bytes either way (`setCore(false)` runs the
+  TypeScript), with the shortest path about five times faster.
 - **Safety**: every output is decoded and compared with the input pixels; on any mismatch the image is written as a
   plain RGBA/Paeth/zlib PNG instead.
 
-Everything is bounded by work, never by the clock, so two runs write the same bytes. About 30 s for a set of 8 on a
+Everything is bounded by work, never by the clock, so two runs write the same bytes. About 22 s for a set of 8 on a
 2016 laptop core.
 
 License: MIT.

@@ -2,7 +2,10 @@
 // match finder sees is cached once, then each block's parse is the shortest path through the data under a bit-cost
 // model, iterated with the model re-estimated from the last parse; blocks are split where two Huffman codes beat one,
 // and each block's code lengths are length-limited (package-merge) with the cheapest header encoding. Deterministic:
-// every bound is a count of work.
+// every bound is a count of work. The two hot loops (findMatches, shortestPath) run in the WebAssembly core (core.ts),
+// which mirrors the TypeScript here step for step and writes the same bytes, two to five times faster.
+
+import { coreFindMatches, coreShortestPath, type CoreMatches } from './core.ts';
 
 // ---------------------------------------------------------------- deflate's tables
 
@@ -48,7 +51,13 @@ const TAIL = 1 << 24;
  * of at least `nice` bytes ends a search; the positions it covers ("interior") still go into the tree, and their
  * matches, the long match's own tail among them, are flagged TAIL: the parse tries each only at its full length.
  */
-export type Matches = { start: Int32Array; pool: Uint32Array };
+export type Matches = { start: Int32Array | Uint32Array; pool: Uint32Array; core?: CoreMatches['core'] };
+
+/** Whether the WebAssembly core runs the match finder and the shortest path (the TypeScript twins otherwise). */
+let useCore = true;
+export function setCore(on: boolean): void {
+  useCore = on;
+}
 
 /** The pool, twice as large. */
 function grow(pool: Uint32Array): Uint32Array {
@@ -58,6 +67,7 @@ function grow(pool: Uint32Array): Uint32Array {
 }
 
 export function findMatches(data: Uint8Array, depth: number, nice: number, stride = 0): Matches {
+  if (useCore) return coreFindMatches(data, depth, nice, stride);
   const n = data.length;
   // w4[i]: the four bytes from i as one word, to compare matches four bytes a step.
   const w4 = new Int32Array(n);
@@ -273,6 +283,11 @@ let pathDist = new Uint16Array(0);
 /** The cheapest parse of data[from, to) under the costs, appended to `out`. */
 function shortestPath(data: Uint8Array, m: Matches, from: number, to: number, litCost: Float64Array, lenCost: Float64Array, distCost: Float64Array, out: Lz): void {
   const N = to - from;
+  if (m.core) {
+    const { plen, pdist } = coreShortestPath(m as CoreMatches, from, to, litCost, lenCost, distCost);
+    walkBack(data, from, N, plen, pdist, out);
+    return;
+  }
   if (pathCost.length < N + 1) {
     pathCost = new Float64Array(N + 1);
     pathLen = new Uint16Array(N + 1);
@@ -313,6 +328,11 @@ function shortestPath(data: Uint8Array, m: Matches, from: number, to: number, li
       prevLen = L;
     }
   }
+  walkBack(data, from, N, plen, pdist, out);
+}
+
+/** The items of the path ending at N, by its back links, appended to `out` in order. */
+function walkBack(data: Uint8Array, from: number, N: number, plen: Uint16Array, pdist: Uint16Array, out: Lz): void {
   // Walk back from the end, then write the items forward.
   let count = 0;
   for (let j = N; j > 0; j -= plen[j]) count++;
@@ -797,9 +817,10 @@ function exactBits(lz: Lz, from: number, to: number): number {
 /**
  * iterations: of the cost model; maxChain: the match tree's search depth; nice: the length that ends a search;
  * maxBlocks: per split; stride: every stride-th position inside a long match keeps all its match lengths (0: none);
- * polish: rounds of re-parsing each final block on its own costs and splitting again.
+ * polish: rounds of re-parsing each final block on its own costs and splitting again; longStart: probe a second start,
+ * a greedy parse of long matches only (it wins on photo-like data only).
  */
-export type Options = { iterations: number; maxChain: number; nice: number; maxBlocks: number; stride?: number; polish?: number };
+export type Options = { iterations: number; maxChain: number; nice: number; maxBlocks: number; stride?: number; polish?: number; longStart?: boolean };
 
 /** The raw deflate stream of data. */
 export function deflateRaw(data: Uint8Array, opt: Options, matches?: Matches): Uint8Array {
@@ -876,10 +897,9 @@ export function deflateRaw(data: Uint8Array, opt: Options, matches?: Matches): U
     const g3 = new Lz();
     greedy(data, m, from, to, g3, 3);
     const g12 = new Lz();
-    greedy(data, m, from, to, g12, LONG_START);
+    if (opt.longStart) greedy(data, m, from, to, g12, LONG_START);
     const a = refine(from, to, g3, PROBE);
-    const c = refine(from, to, g12, PROBE);
-    const w = a.bits <= c.bits ? a : c;
+    const w = opt.longStart ? [a, refine(from, to, g12, PROBE)].reduce((x, y) => (x.bits <= y.bits ? x : y)) : a;
     const r = refine(from, to, w.best, Math.max(0, opt.iterations - PROBE));
     let best = r.best;
     let bestBits = r.bits;

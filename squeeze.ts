@@ -113,11 +113,11 @@ export function filtered(f: Form, width: number, height: number, choice: number 
  * of their bytes, about 2 points of 1000 each) while costing the most time, so the light effort keeps the set's wall
  * low wherever the draw lands, by work, not by the clock.
  */
-export type Effort = { iterations: number; depth: number; stride: number; polish: number; choices: (number | string)[] };
+export type Effort = { iterations: number; depth: number; stride: number; polish: number; longStart: boolean; choices: (number | string)[] };
 export type Settings = { full: Effort; heavy: Effort; heavyBytes: number; dump?: (raw: Uint8Array, ct: number) => void };
 export const DEFAULTS: Settings = {
-  full: { iterations: 3, depth: 512, stride: 0, polish: 0, choices: [0, 'brute', 'brute70'] },
-  heavy: { iterations: 2, depth: 128, stride: 0, polish: 0, choices: [0, 'brute'] },
+  full: { iterations: 3, depth: 512, stride: 0, polish: 0, longStart: true, choices: [0, 'brute', 'brute70'] },
+  heavy: { iterations: 2, depth: 128, stride: 0, polish: 0, longStart: true, choices: [0, 'brute'] },
   heavyBytes: 400_000,
 };
 
@@ -176,7 +176,7 @@ export function squeeze(rgba: Uint8Array, width: number, height: number, set: Se
   }
   const { f, raw, effort } = best;
   set.dump?.(raw, f.ct);
-  let z = zlibOf(deflateRaw(raw, { iterations: effort.iterations, maxChain: effort.depth, nice: 258, maxBlocks: 30, stride: effort.stride, polish: effort.polish }), adler32(raw));
+  let z = zlibOf(deflateRaw(raw, { iterations: effort.iterations, maxChain: effort.depth, nice: 258, maxBlocks: 30, stride: effort.stride, polish: effort.polish, longStart: effort.longStart }), adler32(raw));
   // Should the stream not inflate back to exactly the data, zlib's own stream of it.
   let back: Uint8Array | null = null;
   try {
