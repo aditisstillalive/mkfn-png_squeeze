@@ -62,47 +62,84 @@ export function formsOf(rgba: Uint8Array): Form[] {
 const BRUTE_LEVEL = 4;
 const BRUTE_CONTEXT = 32768;
 
+/** The weight of an unfiltered row's bytes under a brute-force choice: 'brute' 1, 'bruteNN' NN%. */
+const zeroWeightOf = (choice: string): number => (choice.length > 5 ? Number(choice.slice(5)) / 100 : 1);
+
 /**
  * The filtered data, each row behind its filter byte: a fixed filter (0 to 4) for every row, or per row the one zlib
  * writes in the fewest bytes after the data before it ('brute', or 'bruteNN' leaning to unfiltered rows, their bytes
- * weighed at NN%).
+ * weighed at NN%), for each of `choices`.
+ *
+ * 'brute70': brute force with the unfiltered row's bytes weighed at 0.7, which keeps rows unfiltered where the image
+ * repeats across rows (a filter row by row breaks those repeats for the rows after it). The brute-force choices run
+ * together: where two of them have the same bytes in the window before a row (their choices last differed on a row
+ * now out of it), zlib weighs that row's five filters once for both. The same bytes as running each alone.
  */
-export function filtered(f: Form, width: number, height: number, choice: number | string): Uint8Array {
+export function filteredAll(f: Form, width: number, height: number, choices: (number | string)[]): Uint8Array[] {
   const stride = width * f.bpp;
-  const raw = new Uint8Array(height * (stride + 1));
+  const out = choices.map(() => new Uint8Array(height * (stride + 1)));
+  const brute = choices.flatMap((c, i) => (typeof c === 'string' ? [i] : []));
+  const weights = brute.map((i) => zeroWeightOf(choices[i] as string));
+  const V = brute.length;
   const trial = Array.from({ length: 5 }, (_, t) => {
     const r = new Uint8Array(stride + 1);
     r[0] = t;
     return r;
   });
-  // 'brute70': brute force with the unfiltered row's bytes weighed at 0.7, which keeps rows unfiltered where the
-  // image repeats across rows (a filter row by row breaks those repeats for the rows after it).
-  const zeroWeight = typeof choice === 'string' && choice.length > 5 ? Number(choice.slice(5)) / 100 : 1;
+  // lastDiff[v * V + w]: the end of the last row on which v and w chose differently (-1: none yet).
+  const lastDiff = new Int32Array(V * V).fill(-1);
+  const costs = Array.from({ length: V }, () => new Float64Array(5));
+  const rep = new Int32Array(V);
+  const types = new Int32Array(V);
   for (let y = 0; y < height; y++) {
     const cur = f.samples.subarray(y * stride, (y + 1) * stride);
     const prev = y === 0 ? null : f.samples.subarray((y - 1) * stride, y * stride);
     const at = y * (stride + 1);
-    if (typeof choice === 'number') {
-      raw[at] = choice;
-      filterRow(choice, cur, prev, f.bpp, raw.subarray(at + 1, at + 1 + stride));
-      continue;
-    }
-    const before = raw.subarray(Math.max(0, at - BRUTE_CONTEXT), at);
-    let type = 0;
-    let best = Infinity;
-    for (let t = 0; t < 5; t++) {
-      const r = trial[t];
-      filterRow(t, cur, prev, f.bpp, r.subarray(1));
-      let cost = deflateRawSync(r, before.length === 0 ? { level: BRUTE_LEVEL, memLevel: 9 } : { level: BRUTE_LEVEL, memLevel: 9, dictionary: before }).length;
-      if (t === 0) cost *= zeroWeight;
-      if (cost < best) {
-        best = cost;
-        type = t;
+    choices.forEach((c, i) => {
+      if (typeof c !== 'number') return;
+      out[i][at] = c;
+      filterRow(c, cur, prev, f.bpp, out[i].subarray(at + 1, at + 1 + stride));
+    });
+    if (V === 0) continue;
+    for (let t = 0; t < 5; t++) filterRow(t, cur, prev, f.bpp, trial[t].subarray(1));
+    const from = Math.max(0, at - BRUTE_CONTEXT);
+    for (let v = 0; v < V; v++) {
+      rep[v] = v;
+      for (let w = 0; w < v; w++) {
+        const d = lastDiff[v * V + w];
+        if (rep[w] === w && (d === -1 || d <= from)) {
+          rep[v] = w;
+          break;
+        }
       }
+      if (rep[v] !== v) continue;
+      const before = out[brute[v]].subarray(from, at);
+      for (let t = 0; t < 5; t++)
+        costs[v][t] = deflateRawSync(trial[t], before.length === 0 ? { level: BRUTE_LEVEL, memLevel: 9 } : { level: BRUTE_LEVEL, memLevel: 9, dictionary: before }).length;
     }
-    raw.set(trial[type], at);
+    for (let v = 0; v < V; v++) {
+      const c = costs[rep[v]];
+      let type = 0;
+      let best = Infinity;
+      for (let t = 0; t < 5; t++) {
+        const cost = t === 0 ? c[t] * weights[v] : c[t];
+        if (cost < best) {
+          best = cost;
+          type = t;
+        }
+      }
+      types[v] = type;
+      out[brute[v]].set(trial[type], at);
+    }
+    for (let v = 0; v < V; v++)
+      for (let w = 0; w < V; w++) if (types[v] !== types[w]) lastDiff[v * V + w] = at + stride + 1;
   }
-  return raw;
+  return out;
+}
+
+/** The filtered data under one choice (see filteredAll). */
+export function filtered(f: Form, width: number, height: number, choice: number | string): Uint8Array {
+  return filteredAll(f, width, height, [choice])[0];
 }
 
 /**
@@ -162,11 +199,8 @@ export function squeeze(rgba: Uint8Array, width: number, height: number, set: Se
     const bytes0 = deflateSync(raw0, { level: 6, memLevel: 9 }).length + extra;
     const effort = !f.palette && bytes0 >= set.heavyBytes ? set.heavy : set.full;
     cands.push({ f, raw: raw0, bytes: bytes0, effort });
-    for (const c of f.palette ? set.paletteChoices : effort.choices) {
-      if (c === 0) continue;
-      const raw = filtered(f, width, height, c);
-      cands.push({ f, raw, bytes: deflateSync(raw, { level: 6, memLevel: 9 }).length + extra, effort });
-    }
+    const choices = (f.palette ? set.paletteChoices : effort.choices).filter((c) => c !== 0);
+    filteredAll(f, width, height, choices).forEach((raw) => cands.push({ f, raw, bytes: deflateSync(raw, { level: 6, memLevel: 9 }).length + extra, effort }));
   }
   let best = cands.reduce((a, c) => (c.bytes < a.bytes ? c : a));
   const near = cands.filter((c) => c.bytes <= best.bytes * NEAR);
