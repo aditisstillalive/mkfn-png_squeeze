@@ -1,12 +1,12 @@
 // The search: the colour forms that hold the image exactly, the row filters, and the deflate stream of the winner.
-import { deflateSync } from 'node:zlib';
+import { deflateRawSync, deflateSync } from 'node:zlib';
 import { adler32, filterRow, writePng } from './png.ts';
 import { deflateRaw, zlibOf } from './deflate.ts';
 
-type Form = { ct: number; bpp: number; samples: Uint8Array; plte: Uint8Array | null; trns: Uint8Array | null; palette: boolean };
+export type Form = { ct: number; bpp: number; samples: Uint8Array; plte: Uint8Array | null; trns: Uint8Array | null; palette: boolean };
 
 /** The colour forms that hold the image exactly. */
-function formsOf(rgba: Uint8Array): Form[] {
+export function formsOf(rgba: Uint8Array): Form[] {
   const n = rgba.length >>> 2;
   const u32 = new Uint32Array(rgba.buffer, rgba.byteOffset, n);
   let opaque = true;
@@ -18,10 +18,12 @@ function formsOf(rgba: Uint8Array): Form[] {
     if (counts.size <= 256) counts.set(u32[i], (counts.get(u32[i]) ?? 0) + 1);
   }
   const forms: Form[] = [];
-  if (counts.size <= 256) {
+  // A palette, unless the image is opaque grey (grey samples are its palette already). Written unfiltered (the screen
+  // shows filters never pay on palette indices here), its order changes only tRNS: transparent entries first, then by count.
+  if (counts.size <= 256 && !(grey && opaque)) {
     const cols = [...counts.entries()].map(([w, c]) => ({ w, c, r: w & 255, g: (w >>> 8) & 255, b: (w >>> 16) & 255, a: w >>> 24 }));
     const lum = (x: { r: number; g: number; b: number }) => 299 * x.r + 587 * x.g + 114 * x.b;
-    for (const order of ['count', 'lum']) {
+    for (const order of ['count']) {
       const e = [...cols].sort((x, y) => {
         const tx = x.a === 255 ? 1 : 0;
         const ty = y.a === 255 ? 1 : 0;
@@ -63,32 +65,46 @@ function formsOf(rgba: Uint8Array): Form[] {
   return forms;
 }
 
-/** The filtered data, each row behind its filter byte, by a fixed filter (0 to 4) or a per-row heuristic. */
-function filtered(f: Form, width: number, height: number, choice: number | string): Uint8Array {
+/** The zlib level, and the bytes before a row, by which brute force weighs that row's five filters. */
+const BRUTE_LEVEL = 4;
+const BRUTE_CONTEXT = 32768;
+
+/**
+ * The filtered data, each row behind its filter byte: a fixed filter (0 to 4) for every row, or per row the one with
+ * the least sum of absolute values ('minsum') or the one zlib writes in the fewest bytes after the data before it ('brute').
+ */
+export function filtered(f: Form, width: number, height: number, choice: number | string): Uint8Array {
   const stride = width * f.bpp;
   const raw = new Uint8Array(height * (stride + 1));
-  const trial = Array.from({ length: 5 }, () => new Uint8Array(stride));
+  const trial = Array.from({ length: 5 }, (_, t) => {
+    const r = new Uint8Array(stride + 1);
+    r[0] = t;
+    return r;
+  });
   for (let y = 0; y < height; y++) {
     const cur = f.samples.subarray(y * stride, (y + 1) * stride);
     const prev = y === 0 ? null : f.samples.subarray((y - 1) * stride, y * stride);
     const at = y * (stride + 1);
+    if (typeof choice === 'number') {
+      raw[at] = choice;
+      filterRow(choice, cur, prev, f.bpp, raw.subarray(at + 1, at + 1 + stride));
+      continue;
+    }
+    const before = raw.subarray(Math.max(0, at - BRUTE_CONTEXT), at);
     let type = 0;
-    if (typeof choice === 'number') type = choice;
-    else {
-      let best = Infinity;
-      for (let t = 0; t < 5; t++) {
-        filterRow(t, cur, prev, f.bpp, trial[t]);
-        let cost = 0;
-        const r = trial[t];
-        for (let x = 0; x < stride; x++) cost += r[x] < 128 ? r[x] : 256 - r[x];
-        if (cost < best) {
-          best = cost;
-          type = t;
-        }
+    let best = Infinity;
+    for (let t = 0; t < 5; t++) {
+      const r = trial[t];
+      filterRow(t, cur, prev, f.bpp, r.subarray(1));
+      let cost = 0;
+      if (choice === 'minsum') for (let x = 1; x <= stride; x++) cost += r[x] < 128 ? r[x] : 256 - r[x];
+      else cost = deflateRawSync(r, before.length === 0 ? { level: BRUTE_LEVEL, memLevel: 9 } : { level: BRUTE_LEVEL, memLevel: 9, dictionary: before }).length;
+      if (cost < best) {
+        best = cost;
+        type = t;
       }
     }
-    raw[at] = type;
-    filterRow(type, cur, prev, f.bpp, raw.subarray(at + 1, at + 1 + stride));
+    raw.set(trial[type], at);
   }
   return raw;
 }
@@ -101,10 +117,12 @@ export function squeeze(rgba: Uint8Array, width: number, height: number, set: Se
   // Screen every form and filter choice by zlib, then write the winner with the optimal-parsing deflate.
   let best: { f: Form; raw: Uint8Array; bytes: number } | null = null;
   for (const f of formsOf(rgba)) {
-    const choices: (number | string)[] = f.palette ? [0, 1, 2, 'minsum'] : [0, 1, 2, 4, 'minsum'];
+    // On these screenshots only two choices ever win (measured over 24 drawn images): every row unfiltered, or
+    // brute force; zlib at level 6 ranks them as level 9 does.
+    const choices: (number | string)[] = f.palette ? [0] : [0, 'brute'];
     for (const c of choices) {
       const raw = filtered(f, width, height, c);
-      const bytes = deflateSync(raw, { level: 9, memLevel: 9 }).length + (f.plte ? 12 + f.plte.length : 0) + (f.trns ? 12 + f.trns.length : 0);
+      const bytes = deflateSync(raw, { level: 6, memLevel: 9 }).length + (f.plte ? 12 + f.plte.length : 0) + (f.trns ? 12 + f.trns.length : 0);
       if (best === null || bytes < best.bytes) best = { f, raw, bytes };
     }
   }

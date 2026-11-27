@@ -311,8 +311,58 @@ function shortestPath(data: Uint8Array, m: Matches, from: number, to: number, li
 
 // ---------------------------------------------------------------- Huffman codes
 
-/** Code lengths of at most maxBits for the counts (package-merge), into out; 0 for a symbol never seen. */
+/**
+ * Code lengths of at most maxBits for the counts, into out (0 for a symbol never seen): Huffman's own when they fit
+ * (most blocks), else package-merge's.
+ */
 export function limitedLengths(freq: ArrayLike<number>, n: number, maxBits: number, out: Uint8Array): void {
+  if (huffmanLengths(freq, n, maxBits, out)) return;
+  packageMerge(freq, n, maxBits, out);
+}
+
+const hSym = new Int32Array(320);
+const hW = new Float64Array(640);
+const hParent = new Int32Array(640);
+
+/** Huffman's code lengths by the two-queue method; false when one is past maxBits. */
+function huffmanLengths(freq: ArrayLike<number>, n: number, maxBits: number, out: Uint8Array): boolean {
+  out.fill(0, 0, n);
+  let m = 0;
+  for (let i = 0; i < n; i++) if (freq[i] > 0) hSym[m++] = i;
+  if (m === 0) return true;
+  if (m === 1) {
+    out[hSym[0]] = 1;
+    return true;
+  }
+  const syms = Array.from(hSym.subarray(0, m)).sort((a, b) => freq[a] - freq[b] || a - b);
+  // Leaves 0 .. m-1 (ascending weight), internal nodes m .. 2m-2 made in ascending weight order.
+  for (let i = 0; i < m; i++) hW[i] = freq[syms[i]];
+  let leaf = 0;
+  let node = m;
+  for (let k = m; k < 2 * m - 1; k++) {
+    let a: number;
+    let b: number;
+    if (leaf < m && (node >= k || hW[leaf] <= hW[node])) a = leaf++;
+    else a = node++;
+    if (leaf < m && (node >= k || hW[leaf] <= hW[node])) b = leaf++;
+    else b = node++;
+    hW[k] = hW[a] + hW[b];
+    hParent[a] = k;
+    hParent[b] = k;
+  }
+  // Depths from the root down (parents come after their children).
+  const depth = new Uint8Array(2 * m - 1);
+  depth[2 * m - 2] = 0;
+  for (let k = 2 * m - 3; k >= 0; k--) {
+    depth[k] = depth[hParent[k]] + 1;
+    if (k < m && depth[k] > maxBits) return false;
+  }
+  for (let i = 0; i < m; i++) out[syms[i]] = depth[i];
+  return true;
+}
+
+/** Code lengths of at most maxBits by package-merge (optimal under the limit). */
+function packageMerge(freq: ArrayLike<number>, n: number, maxBits: number, out: Uint8Array): void {
   out.fill(0, 0, n);
   const syms: number[] = [];
   for (let i = 0; i < n; i++) if (freq[i] > 0) syms.push(i);
