@@ -110,7 +110,7 @@ export function filtered(f: Form, width: number, height: number, choice: number 
 }
 
 export type Settings = { iterations: number; depth: number; dump?: (raw: Uint8Array, ct: number) => void };
-export const DEFAULTS: Settings = { iterations: 6, depth: 512 };
+export const DEFAULTS: Settings = { iterations: 4, depth: 512 };
 
 /** The smallest PNG this entry finds for the image. */
 export function squeeze(rgba: Uint8Array, width: number, height: number, set: Settings = DEFAULTS): Uint8Array {
@@ -128,7 +128,7 @@ export function squeeze(rgba: Uint8Array, width: number, height: number, set: Se
   }
   const { f, raw } = best!;
   set.dump?.(raw, f.ct);
-  const z = zlibOf(deflateRaw(raw, { iterations: set.iterations, maxChain: set.depth, nice: 258, maxBlocks: 15 }), adler32(raw));
+  const z = zlibOf(deflateRaw(raw, { iterations: set.iterations, maxChain: set.depth, nice: 258, maxBlocks: 30 }), adler32(raw));
   return writePng(width, height, f.ct, f.plte, f.trns, z);
 }
 

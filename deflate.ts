@@ -31,9 +31,10 @@ for (let s = 0; s < 30; s++) for (let d = DBASE[s]; d < DBASE[s] + (1 << DEXT[s]
 const WINDOW = 32768;
 /** The shortest match the second start's greedy parse takes, and the iterations tried from each start. */
 const LONG_START = 12;
-const PROBE = 2;
+const PROBE = 1;
 /** The flag of a cached match that is the tail of a long match found before: the parse tries only its full length. */
 const TAIL = 1 << 24;
+const INNER_NICE = 258;
 const MAX_MATCH = 258;
 
 // ---------------------------------------------------------------- the match cache
@@ -44,6 +45,13 @@ const MAX_MATCH = 258;
  * A match of at least `nice` bytes ends the search and the positions it covers are not searched (they keep no matches).
  */
 export type Matches = { start: Int32Array; pool: Uint32Array };
+
+/** The pool, twice as large. */
+function grow(pool: Uint32Array): Uint32Array {
+  const g = new Uint32Array(pool.length * 2);
+  g.set(pool);
+  return g;
+}
 
 export function findMatches(data: Uint8Array, depth: number, nice: number, innerDepth = depth): Matches {
   const n = data.length;
@@ -60,14 +68,6 @@ export function findMatches(data: Uint8Array, depth: number, nice: number, inner
   const start = new Int32Array(n + 1);
   let pool = new Uint32Array(Math.max(1024, n));
   let np = 0;
-  const push = (v: number) => {
-    if (np === pool.length) {
-      const grown = new Uint32Array(pool.length * 2);
-      grown.set(pool);
-      pool = grown;
-    }
-    pool[np++] = v;
-  };
   let skip = 0;
   let skipLen = 0;
   let skipDist = 0;
@@ -89,7 +89,7 @@ export function findMatches(data: Uint8Array, depth: number, nice: number, inner
         // Too near the end for the tree: a length-3 match from the hash table alone.
         const h3 = Math.imul((data[pos] << 16) | (data[pos + 1] << 8) | data[pos + 2], 0x9e3779b1) >>> (32 - H3);
         const c3 = head3[h3];
-        if (pos - c3 <= WINDOW && data[c3] === data[pos] && data[c3 + 1] === data[pos + 1] && data[c3 + 2] === data[pos + 2]) push(flag | (3 << 15) | (pos - c3 - 1));
+        if (pos - c3 <= WINDOW && data[c3] === data[pos] && data[c3 + 1] === data[pos + 1] && data[c3 + 2] === data[pos + 2]) { if (np === pool.length) pool = grow(pool); pool[np++] = flag | (3 << 15) | (pos - c3 - 1); }
       }
       continue;
     }
@@ -100,18 +100,19 @@ export function findMatches(data: Uint8Array, depth: number, nice: number, inner
     let best = 2;
     if (!interior && c3 > cutoff && data[c3] === data[pos] && data[c3 + 1] === data[pos + 1] && data[c3 + 2] === data[pos + 2]) {
       best = 3;
-      push((3 << 15) | (pos - c3 - 1));
+      { if (np === pool.length) pool = grow(pool); pool[np++] = (3 << 15) | (pos - c3 - 1); }
     }
     const h4 = Math.imul(w4[pos], 0x9e3779b1) >>> (32 - H4);
     let cur = head4[h4];
     head4[h4] = pos;
     let ltSlot = 2 * (pos & MASK);
     let gtSlot = ltSlot + 1;
-    const niceHere = nice < maxLen ? nice : maxLen;
+    const niceWalk = interior ? INNER_NICE : nice;
+    const niceHere = niceWalk < maxLen ? niceWalk : maxLen;
     if (cur <= cutoff) {
       child[ltSlot] = -WINDOW - 1;
       child[gtSlot] = -WINDOW - 1;
-      if (interior && skipLen >= 3) push(TAIL | (skipLen << 15) | (skipDist - 1));
+      if (interior && skipLen >= 3) { if (np === pool.length) pool = grow(pool); pool[np++] = TAIL | (skipLen << 15) | (skipDist - 1); }
       continue;
     }
     let bestLt = 0;
@@ -132,7 +133,7 @@ export function findMatches(data: Uint8Array, depth: number, nice: number, inner
         }
         if (len > best) {
           best = len;
-          push(flag | (len << 15) | (pos - cur - 1));
+          { if (np === pool.length) pool = grow(pool); pool[np++] = flag | (len << 15) | (pos - cur - 1); }
         }
         if (len >= niceHere) {
           child[ltSlot] = child[2 * (cur & MASK)];
@@ -159,7 +160,7 @@ export function findMatches(data: Uint8Array, depth: number, nice: number, inner
         break;
       }
     }
-    if (interior && skipLen > best && skipLen >= 3) push(TAIL | (skipLen << 15) | (skipDist - 1));
+    if (interior && skipLen > best && skipLen >= 3) { if (np === pool.length) pool = grow(pool); pool[np++] = TAIL | (skipLen << 15) | (skipDist - 1); }
     if (best >= nice) {
       skip = best - 1;
       skipLen = best;
@@ -600,26 +601,48 @@ const FIXED_LL = new Uint8Array(288);
 for (let i = 0; i < 288; i++) FIXED_LL[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
 const FIXED_DL = new Uint8Array(32).fill(5);
 
-/** Bits of items [from, to) as one block (header included), estimated quickly: for block splitting. */
-function blockBits(lz: Lz, from: number, to: number, ll: Float64Array, d: Float64Array): number {
-  histogram(lz, from, to, ll, d);
-  return dynamicCode(ll, d, true).bits;
-}
-
 // ---------------------------------------------------------------- block splitting
+
+/** The granularity of split points, in items: a range's counts are a difference of prefix sums at these steps. */
+const SPLIT_STEP = 64;
 
 /** Split points (item indices) of lz where coding the parts apart is cheaper, at most maxBlocks blocks. */
 function splitPoints(lz: Lz, maxBlocks: number): number[] {
+  const nch = Math.ceil(lz.size / SPLIT_STEP);
+  if (nch < 4) return [];
+  // Prefix sums of the symbol counts at every SPLIT_STEP items.
+  const pll = new Float64Array((nch + 1) * 288);
+  const pd = new Float64Array((nch + 1) * 32);
+  for (let c = 0; c < nch; c++) {
+    const ob = (c + 1) * 288;
+    const od = (c + 1) * 32;
+    pll.copyWithin(ob, c * 288, (c + 1) * 288);
+    pd.copyWithin(od, c * 32, (c + 1) * 32);
+    const end = Math.min(lz.size, (c + 1) * SPLIT_STEP);
+    for (let i = c * SPLIT_STEP; i < end; i++) {
+      const dist = lz.dist[i];
+      if (dist === 0) pll[ob + lz.litlen[i]]++;
+      else {
+        pll[ob + LEN_SYM[lz.litlen[i]]]++;
+        pd[od + DIST_SYM[dist]]++;
+      }
+    }
+  }
   const ll = new Float64Array(288);
   const d = new Float64Array(32);
-  const cost = (a: number, b: number) => blockBits(lz, a, b, ll, d);
+  /** Estimated bits of the chunks [a, b) as one block. */
+  const cost = (a: number, b: number): number => {
+    for (let k = 0; k < 288; k++) ll[k] = pll[b * 288 + k] - pll[a * 288 + k];
+    for (let k = 0; k < 32; k++) d[k] = pd[b * 32 + k] - pd[a * 32 + k];
+    ll[256] = 1;
+    return dynamicCode(ll, d, true).bits;
+  };
   const splits: number[] = [];
   const done = new Set<number>();
-  if (lz.size < 20) return splits;
   for (;;) {
     if (splits.length + 1 >= maxBlocks) break;
     // The longest range not yet done.
-    const bounds = [0, ...splits, lz.size];
+    const bounds = [0, ...splits, nch];
     let lstart = -1;
     let lend = -1;
     for (let i = 0; i + 1 < bounds.length; i++) {
@@ -629,14 +652,24 @@ function splitPoints(lz: Lz, maxBlocks: number): number[] {
         lend = bounds[i + 1];
       }
     }
-    if (lstart < 0 || lend - lstart < 20) break;
-    // The minimum over split points by a narrowing grid search (as zopfli's FindMinimum).
+    if (lstart < 0 || lend - lstart < 2) break;
+    // The minimum over split points by a narrowing grid search (as zopfli's FindMinimum), then the points left.
     let lo = lstart + 1;
-    let hi = lend;
+    let hi = lend - 1;
     let bestPos = lo;
     let bestCost = Infinity;
     const POINTS = 9;
-    while (hi - lo > POINTS) {
+    for (;;) {
+      if (hi - lo <= POINTS) {
+        for (let p = lo; p <= hi; p++) {
+          const v = cost(lstart, p) + cost(p, lend);
+          if (v < bestCost) {
+            bestCost = v;
+            bestPos = p;
+          }
+        }
+        break;
+      }
       const pts: number[] = [];
       const vals: number[] = [];
       for (let k = 0; k < POINTS; k++) {
@@ -656,10 +689,10 @@ function splitPoints(lz: Lz, maxBlocks: number): number[] {
     if (bestCost >= whole - 64 || bestPos <= lstart || bestPos >= lend) done.add(lstart);
     else {
       splits.push(bestPos);
-      splits.sort((a, b) => a - b);
+      splits.sort((x, y) => x - y);
     }
   }
-  return splits;
+  return splits.map((c) => Math.min(lz.size, c * SPLIT_STEP));
 }
 
 // ---------------------------------------------------------------- the bit writer
