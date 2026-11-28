@@ -638,7 +638,7 @@ const FIXED_DL = new Uint8Array(32).fill(5);
 // ---------------------------------------------------------------- block splitting
 
 /** The granularity of split points, in items: a range's counts are a difference of prefix sums at these steps. */
-const SPLIT_STEP = 16;
+const SPLIT_STEP = 8;
 
 /** Split points (item indices) of lz where coding the parts apart is cheaper, at most maxBlocks blocks. */
 function splitPoints(lz: Lz, maxBlocks: number): number[] {
