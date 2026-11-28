@@ -638,7 +638,7 @@ const FIXED_DL = new Uint8Array(32).fill(5);
 // ---------------------------------------------------------------- block splitting
 
 /** The granularity of split points, in items: a range's counts are a difference of prefix sums at these steps. */
-const SPLIT_STEP = 64;
+const SPLIT_STEP = 32;
 
 /** Split points (item indices) of lz where coding the parts apart is cheaper, at most maxBlocks blocks. */
 function splitPoints(lz: Lz, maxBlocks: number): number[] {
@@ -692,7 +692,7 @@ function splitPoints(lz: Lz, maxBlocks: number): number[] {
     let hi = lend - 1;
     let bestPos = lo;
     let bestCost = Infinity;
-    const POINTS = 9;
+    const POINTS = 15;
     for (;;) {
       if (hi - lo <= POINTS) {
         for (let p = lo; p <= hi; p++) {
@@ -720,7 +720,7 @@ function splitPoints(lz: Lz, maxBlocks: number): number[] {
       hi = bi === POINTS - 1 ? hi : pts[bi + 1];
     }
     const whole = cost(lstart, lend);
-    if (bestCost >= whole - 64 || bestPos <= lstart || bestPos >= lend) done.add(lstart);
+    if (bestCost >= whole - 8 || bestPos <= lstart || bestPos >= lend) done.add(lstart);
     else {
       splits.push(bestPos);
       splits.sort((x, y) => x - y);
