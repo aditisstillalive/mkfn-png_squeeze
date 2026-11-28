@@ -148,12 +148,14 @@ export function filtered(f: Form, width: number, height: number, choice: number 
  * light effort a photo-heavy image gets (`heavy`, when zlib writes its unfiltered form in at least `heavyBytes`).
  * Points per byte saved fall as an image's size grows, and such images gain little from effort (measured: under 0.7%
  * of their bytes, about 2 points of 1000 each) while costing the most time, so the light effort keeps the set's wall
- * low wherever the draw lands, by work, not by the clock.
+ * low wherever the draw lands, by work, not by the clock. Forms of a byte a pixel (palette, grey) get more (`small`):
+ * a quarter of the data of RGBA, so the same share of bytes saved costs a quarter of the time.
  */
 export type Effort = { iterations: number; depth: number; stride: number; polish: number; longStart: boolean; choices: (number | string)[] };
-export type Settings = { full: Effort; heavy: Effort; heavyBytes: number; paletteChoices: (number | string)[]; dump?: (raw: Uint8Array, ct: number) => void };
+export type Settings = { full: Effort; small: Effort; heavy: Effort; heavyBytes: number; paletteChoices: (number | string)[]; dump?: (raw: Uint8Array, ct: number) => void };
 export const DEFAULTS: Settings = {
   full: { iterations: 4, depth: 512, stride: 8, polish: 2, longStart: true, choices: [0, 'brute', 'brute70'] },
+  small: { iterations: 6, depth: 512, stride: 4, polish: 3, longStart: true, choices: [0, 'brute', 'brute70'] },
   heavy: { iterations: 3, depth: 512, stride: 8, polish: 1, longStart: true, choices: [0, 'brute'] },
   heavyBytes: 400_000,
   paletteChoices: [0, 'brute90', 'brute80', 'brute70', 'brute50'],
@@ -193,7 +195,7 @@ export function squeeze(rgba: Uint8Array, width: number, height: number, set: Se
     const extra = 12 * ((f.plte ? 1 : 0) + (f.trns ? 1 : 0)) + (f.plte ? f.plte.length : 0) + (f.trns ? f.trns.length : 0);
     const raw0 = filtered(f, width, height, 0);
     const bytes0 = deflateSync(raw0, { level: 6, memLevel: 9 }).length + extra;
-    const effort = !f.palette && bytes0 >= set.heavyBytes ? set.heavy : set.full;
+    const effort = !f.palette && bytes0 >= set.heavyBytes ? set.heavy : f.bpp === 1 ? set.small : set.full;
     cands.push({ f, raw: raw0, bytes: bytes0, effort });
     const choices = (f.palette ? set.paletteChoices : effort.choices).filter((c) => c !== 0);
     filteredAll(f, width, height, choices).forEach((raw) => cands.push({ f, raw, bytes: deflateSync(raw, { level: 6, memLevel: 9 }).length + extra, effort }));
@@ -201,7 +203,7 @@ export function squeeze(rgba: Uint8Array, width: number, height: number, set: Se
   let best = cands.reduce((a, c) => (c.bytes < a.bytes ? c : a));
   const near = cands.filter((c) => c.bytes <= best.bytes * NEAR);
   let finalists = [best];
-  if (near.length > 1 && best.effort === set.full) {
+  if (near.length > 1 && best.effort !== set.heavy) {
     const extraOf = (f: Form): number => 12 * ((f.plte ? 1 : 0) + (f.trns ? 1 : 0)) + (f.plte ? f.plte.length : 0) + (f.trns ? f.trns.length : 0);
     // A quick estimate of each; when a palette leads, the best PALETTE_FINAL palette candidates are all written and
     // the smallest kept (a palette's filters differ by little, and the estimates misrank them by up to 3%).
