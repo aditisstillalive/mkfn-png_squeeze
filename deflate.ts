@@ -639,21 +639,24 @@ const FIXED_DL = new Uint8Array(32).fill(5);
 
 /** The granularity of split points, in items: a range's counts are a difference of prefix sums at these steps. */
 const SPLIT_STEP = 8;
+/** At most this many chunks (the step grows for longer parses): the prefix sums stay under 42 MB. */
+const SPLIT_CHUNKS = 32768;
 
 /** Split points (item indices) of lz where coding the parts apart is cheaper, at most maxBlocks blocks. */
 function splitPoints(lz: Lz, maxBlocks: number): number[] {
-  const nch = Math.ceil(lz.size / SPLIT_STEP);
+  const step = Math.max(SPLIT_STEP, Math.ceil(lz.size / SPLIT_CHUNKS));
+  const nch = Math.ceil(lz.size / step);
   if (nch < 4) return [];
-  // Prefix sums of the symbol counts at every SPLIT_STEP items.
-  const pll = new Float64Array((nch + 1) * 288);
-  const pd = new Float64Array((nch + 1) * 32);
+  // Prefix sums of the symbol counts at every `step` items.
+  const pll = new Int32Array((nch + 1) * 288);
+  const pd = new Int32Array((nch + 1) * 32);
   for (let c = 0; c < nch; c++) {
     const ob = (c + 1) * 288;
     const od = (c + 1) * 32;
     pll.copyWithin(ob, c * 288, (c + 1) * 288);
     pd.copyWithin(od, c * 32, (c + 1) * 32);
-    const end = Math.min(lz.size, (c + 1) * SPLIT_STEP);
-    for (let i = c * SPLIT_STEP; i < end; i++) {
+    const end = Math.min(lz.size, (c + 1) * step);
+    for (let i = c * step; i < end; i++) {
       const dist = lz.dist[i];
       if (dist === 0) pll[ob + lz.litlen[i]]++;
       else {
@@ -754,7 +757,7 @@ function splitPoints(lz: Lz, maxBlocks: number): number[] {
       splits.sort((x, y) => x - y);
     }
   }
-  return splits.map((c) => Math.min(lz.size, c * SPLIT_STEP));
+  return splits.map((c) => Math.min(lz.size, c * step));
 }
 
 // ---------------------------------------------------------------- the bit writer
