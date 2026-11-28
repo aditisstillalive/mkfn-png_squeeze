@@ -168,6 +168,8 @@ const ESTIMATE_DEPTH = 16;
 const PALETTE_QUICK_DEPTH = 16;
 /** The palette candidates written in full, the best of the quick estimate (it ranks the best within its first three). */
 const PALETTE_FINAL = 3;
+/** The match-tree depth of the light pass that ranks the finalists. */
+const RANK_DEPTH = 128;
 /** Candidates within this share of the best zlib size are ranked by the estimate of this entry's own deflate. */
 const NEAR = 1.03;
 
@@ -222,7 +224,7 @@ export function squeeze(rgba: Uint8Array, width: number, height: number, set: Se
   if (finalists.length > 1) {
     let bestLen = Infinity;
     for (const c of finalists) {
-      const len = deflateRaw(c.raw, { iterations: 1, maxChain: c.effort.depth, nice: 258, maxBlocks: 30, stride: 8, polish: 0, longStart: false }).length;
+      const len = deflateRaw(c.raw, { iterations: 1, maxChain: RANK_DEPTH, nice: 258, maxBlocks: 30, stride: 8, polish: 0, longStart: false }).length;
       if (len < bestLen) {
         bestLen = len;
         best = c;
