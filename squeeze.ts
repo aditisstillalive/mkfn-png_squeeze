@@ -217,12 +217,20 @@ export function squeeze(rgba: Uint8Array, width: number, height: number, set: Se
       .sort((x, y) => x.bits - y.bits);
     finalists = quick[0].c.f.palette ? quick.filter((q) => q.c.f.palette).slice(0, PALETTE_FINAL).map((q) => q.c) : [quick[0].c];
   }
-  let out: Uint8Array | null = null;
-  for (const c of finalists) {
-    const png = encode(c.f, c.raw, c.effort, width, height, set);
-    if (out === null || png.length < out.length) out = png;
-  }
-  return out!;
+  // Several finalists: ranked by the deflate at full effort's settings (not the small effort's extra rounds), the best
+  // then written at its own effort.
+  if (finalists.length > 1) {
+    let bestLen = Infinity;
+    for (const c of finalists) {
+      const e = set.full;
+      const len = deflateRaw(c.raw, { iterations: e.iterations, maxChain: e.depth, nice: 258, maxBlocks: 30, stride: e.stride, polish: e.polish, longStart: e.longStart }).length;
+      if (len < bestLen) {
+        bestLen = len;
+        best = c;
+      }
+    }
+  } else best = finalists[0];
+  return encode(best.f, best.raw, best.effort, width, height, set);
 }
 
 /** The PNG of one candidate, its data written by the optimal-parsing deflate (zlib's, should that not inflate back). */
