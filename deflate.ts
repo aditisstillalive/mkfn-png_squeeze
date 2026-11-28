@@ -38,7 +38,7 @@ const LONG_START = 12;
 /** The iterations run from each start before the better goes on. */
 const PROBE = 1;
 /** The passes priced by whole code lengths after the iterations. */
-const EXACT = 3;
+const EXACT = 1;
 /** The flag of a cached match that is the tail of a long match found before: the parse tries only its full length. */
 const TAIL = 1 << 24;
 
