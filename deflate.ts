@@ -569,18 +569,6 @@ function treeOf(ll: Uint8Array, dl: Uint8Array, flags: number): Tree {
     }
     while (count-- > 0) rle.push(v, 0);
   }
-  let best = headerOf(hlit, hdist, rle);
-  // Then the runs written the cheapest way under the code-length code just built, and the code built again.
-  for (let pass = 0; pass < HEADER_PASSES; pass++) {
-    const t = headerOf(hlit, hdist, optimalRle(lens, best.clLen));
-    if (t.bits >= best.bits) break;
-    best = t;
-  }
-  return best;
-}
-
-/** The header of the given code-length symbols: their code, its size, and the bits of all of it. */
-function headerOf(hlit: number, hdist: number, rle: number[]): Tree {
   const clCount = new Float64Array(19);
   for (let i = 0; i < rle.length; i += 2) clCount[rle[i]]++;
   const clLen = new Uint8Array(19);
@@ -593,60 +581,6 @@ function headerOf(hlit: number, hdist: number, rle: number[]): Tree {
     bits += clLen[s] + (s === 16 ? 2 : s === 17 ? 3 : s === 18 ? 7 : 0);
   }
   return { hlit, hdist, hclen, clLen, rle, bits };
-}
-
-const HEADER_PASSES = 2;
-
-/** Each run of equal lengths written as the cheapest mix of literals and repeats, priced by clLen (unused: 8 bits). */
-function optimalRle(lens: Uint8Array, clLen: Uint8Array): number[] {
-  const c = (s: number): number => (clLen[s] || 8) + (s === 16 ? 2 : s === 17 ? 3 : s === 18 ? 7 : 0);
-  const rle: number[] = [];
-  const N = lens.length;
-  const dp = new Float64Array(N + 2);
-  const how = new Int32Array(N + 2); // symbol << 16 | count
-  for (let i = 0; i < N; ) {
-    const v = lens[i];
-    let count = 1;
-    while (i + count < N && lens[i + count] === v) count++;
-    i += count;
-    dp.fill(Infinity, 0, count + 1);
-    dp[0] = 0;
-    for (let k = 0; k < count; k++) {
-      const base = dp[k];
-      if (base === Infinity) continue;
-      if (base + c(v) < dp[k + 1]) {
-        dp[k + 1] = base + c(v);
-        how[k + 1] = (v << 16) | 1;
-      }
-      if (v === 0) {
-        for (let r = 3; r <= 10 && k + r <= count; r++)
-          if (base + c(17) < dp[k + r]) {
-            dp[k + r] = base + c(17);
-            how[k + r] = (17 << 16) | r;
-          }
-        for (let r = 11; r <= 138 && k + r <= count; r++)
-          if (base + c(18) < dp[k + r]) {
-            dp[k + r] = base + c(18);
-            how[k + r] = (18 << 16) | r;
-          }
-      } else if (k >= 1) {
-        for (let r = 3; r <= 6 && k + r <= count; r++)
-          if (base + c(16) < dp[k + r]) {
-            dp[k + r] = base + c(16);
-            how[k + r] = (16 << 16) | r;
-          }
-      }
-    }
-    const toks: number[] = [];
-    for (let k = count; k > 0; ) {
-      const sym = how[k] >>> 16;
-      const r = how[k] & 0xffff;
-      toks.push(sym, sym === 16 ? r - 3 : sym === 17 ? r - 3 : sym === 18 ? r - 11 : 0);
-      k -= r;
-    }
-    for (let t = toks.length - 2; t >= 0; t -= 2) rle.push(toks[t], toks[t + 1]);
-  }
-  return rle;
 }
 
 function bestTree(ll: Uint8Array, dl: Uint8Array): Tree {
