@@ -160,7 +160,7 @@ export const DEFAULTS: Settings = {
   palette: { iterations: 6, depth: 512, stride: 4, polish: 3, longStart: true, choices: [] },
   heavy: { iterations: 3, depth: 512, stride: 8, polish: 1, longStart: true, choices: [0, 'brute'] },
   heavyBytes: 400_000,
-  paletteChoices: [0, 'brute90', 'brute80', 'brute70', 'brute50'],
+  paletteChoices: [0, 'brute90', 'brute80', 'brute70'],
 };
 
 /** The rows of the filtered data in every other band of SAMPLE_BAND rows: what the estimate ranks candidates on. */
