@@ -217,13 +217,12 @@ export function squeeze(rgba: Uint8Array, width: number, height: number, set: Se
       .sort((x, y) => x.bits - y.bits);
     finalists = quick[0].c.f.palette ? quick.filter((q) => q.c.f.palette).slice(0, PALETTE_FINAL).map((q) => q.c) : [quick[0].c];
   }
-  // Several finalists: ranked by the deflate at full effort's settings (not the small effort's extra rounds), the best
-  // then written at its own effort.
+  // Several finalists: ranked by a light pass of the deflate (one iteration, no re-parse rounds), the best then
+  // written at its own effort.
   if (finalists.length > 1) {
     let bestLen = Infinity;
     for (const c of finalists) {
-      const e = set.full;
-      const len = deflateRaw(c.raw, { iterations: e.iterations, maxChain: e.depth, nice: 258, maxBlocks: 30, stride: e.stride, polish: e.polish, longStart: e.longStart }).length;
+      const len = deflateRaw(c.raw, { iterations: 1, maxChain: c.effort.depth, nice: 258, maxBlocks: 30, stride: 8, polish: 0, longStart: false }).length;
       if (len < bestLen) {
         bestLen = len;
         best = c;
