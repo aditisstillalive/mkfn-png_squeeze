@@ -154,7 +154,7 @@ export type Effort = { iterations: number; depth: number; stride: number; polish
 export type Settings = { full: Effort; heavy: Effort; heavyBytes: number; paletteChoices: (number | string)[]; dump?: (raw: Uint8Array, ct: number) => void };
 export const DEFAULTS: Settings = {
   full: { iterations: 3, depth: 512, stride: 8, polish: 1, longStart: true, choices: [0, 'brute', 'brute70'] },
-  heavy: { iterations: 2, depth: 128, stride: 8, polish: 1, longStart: true, choices: [0, 'brute'] },
+  heavy: { iterations: 3, depth: 512, stride: 8, polish: 1, longStart: true, choices: [0, 'brute'] },
   heavyBytes: 400_000,
   paletteChoices: [0, 'brute90', 'brute80', 'brute70', 'brute50'],
 };
